@@ -17,6 +17,12 @@ impl OscSender {
         Ok(Self { sock, to_addr })
     }
 
+    /// Local UDP port actually bound (useful when binding to port 0 in tests)
+    #[allow(dead_code)]
+    pub fn local_port(&self) -> Option<u16> {
+        self.sock.local_addr().ok().map(|a| a.port())
+    }
+
     pub fn send(&self, osc_path: &str, volume: f32) -> Result<(), Box<dyn Error>> {
         let msg_buf = encoder::encode(&OscPacket::Message(OscMessage {
             addr: osc_path.to_string(),
@@ -30,31 +36,56 @@ impl OscSender {
 mod tests {
     use super::*;
 
-    /// Tests if the OSC message is correctly sent and received.
-    fn send(osc_sender: &OscSender, osc_path: &str, value: f32) {
-        if let Err(err) = osc_sender.send(osc_path, value) {
-            eprintln!("DBG Errpr {err}");
-        }
+    /// Bind a receiver on an ephemeral port and check what the sender
+    /// actually put on the wire.  Ephemeral ports mean the tests do not
+    /// collide with a running GUI (which owns 5200/5020).
+    fn receiver() -> Result<(UdpSocket, SocketAddrV4), Box<dyn Error>> {
+        let sock = UdpSocket::bind("127.0.0.1:0")?;
+        let addr = match sock.local_addr()?.ip() {
+            std::net::IpAddr::V4(ip) => SocketAddrV4::new(ip, sock.local_addr()?.port()),
+            _ => unreachable!(),
+        };
+        Ok((sock, addr))
     }
+
+    fn receive(sock: &UdpSocket) -> Result<rosc::OscPacket, Box<dyn Error>> {
+        sock.set_read_timeout(Some(std::time::Duration::from_secs(1)))?;
+        let mut buf = [0u8; 256];
+        let (n, _) = sock.recv_from(&mut buf)?;
+        Ok(rosc::decoder::decode_udp(&buf[..n])?.1)
+    }
+
     #[test]
     fn test_send_osc_volume() -> Result<(), Box<dyn Error>> {
-        let test_port = 5020;
-        let test_addr = format!("127.0.0.1:{}", test_port);
-        let osc_sender = OscSender::new("127.0.0.1:5200", &test_addr)?;
-        // Send test OSC message
-        send(&osc_sender, "/v/1", 1.0);
-        send(&osc_sender, "/v/2", 0.2002);
-        send(&osc_sender, "/v/3", 0.3002);
-        send(&osc_sender, "/v/4", 0.999);
-
+        let (rx, addr) = receiver()?;
+        let osc_sender = OscSender::new("127.0.0.1:0", &addr.to_string())?;
+        osc_sender.send("/v/1", 1.0)?;
+        osc_sender.send("/v/2", 0.2002)?;
+        osc_sender.send("/v/3", 0.3002)?;
+        osc_sender.send("/v/4", 0.999)?;
+        for (i, expected) in [(1, 1.0), (2, 0.2002), (3, 0.3002), (4, 0.999)] {
+            match receive(&rx)? {
+                OscPacket::Message(m) => {
+                    assert_eq!(m.addr, format!("/v/{i}"));
+                    assert_eq!(m.args, vec![OscType::Float(expected)]);
+                }
+                other => panic!("unexpected packet {other:?}"),
+            }
+        }
         Ok(())
     }
     #[test]
     fn test_send_osc_master() -> Result<(), Box<dyn Error>> {
-        let test_port = 5020;
-        let test_addr = format!("127.0.0.1:{}", test_port);
-        let osc_sender = OscSender::new("127.0.0.1:5200", &test_addr)?;
-        send(&osc_sender, "/M", 0.0);
+        let (rx, addr) = receiver()?;
+        let osc_sender = OscSender::new("127.0.0.1:0", &addr.to_string())?;
+        osc_sender.send("/M/{}", 0.0)?;
+        match receive(&rx)? {
+            OscPacket::Message(m) => {
+                assert_eq!(m.addr, "/M/{}");
+                assert_eq!(m.args, vec![OscType::Float(0.0)]);
+            }
+            other => panic!("unexpected packet {other:?}"),
+        }
         Ok(())
     }
 }

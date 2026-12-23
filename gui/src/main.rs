@@ -1,19 +1,15 @@
 //! Front end for Qzn3t pedal
 //! Designed to run on a touch screen
-//! PLANNED: Allow editing the volume of effects
 extern crate simple;
 use crate::app::App;
-use crate::tuner_support::draw_char;
 use clap::Parser;
 use notify::{Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use pedal_state::PedalState;
 use pedal_state::read_state;
 use pedal_state::write_state;
-use rand::random;
 use send_osc::OscSender;
-use simple::{Event, Rect, event::MouseEventType, hide_mouse};
+use simple::{event::MouseEventType, hide_mouse};
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::env;
 use std::error::Error;
 use std::fs::metadata;
@@ -37,20 +33,11 @@ use tuner::TunerData;
 use tuner::TunerNote;
 use tuner::get_results;
 mod app;
+mod input;
+mod rect;
 mod send_osc;
-mod tuner_support;
-const COLOUR_BLUE: [u8; 4] = [0, 0, 0xff, 0xff];
-const COLOUR_GREEN: [u8; 4] = [0, 0xff, 0, 0xff];
-const COLOUR_RED: [u8; 4] = [0xff, 0, 0, 0xff];
-const COLOUR_BLACK: [u8; 4] = [0, 0, 0, 0xff];
-const COLOUR_WHITE: [u8; 4] = [0xff, 0xff, 0xff, 0xff];
-/// Sliders.
-const COLOUR_SELECTED: [u8; 4] = [0xf0, 0x0f, 0xff, 0x88];
-const COLOUR_UNSELECTED: [u8; 4] = [0x0f, 0xf0, 0xff, 0x88];
-const COLOUR_THUMB: [u8; 4] = COLOUR_RED;
-/// Background of the slider
-const COLOUR_BACKGROUND: [u8; 4] = [0xf8, 0xf0, 0xf0, 255];
-
+mod theme;
+mod widget;
 /// The number of "cents" above or below the actual tuned frequency
 /// that is defined a s"in tune"
 const CENTS_TOLERANCE: f32 = 10.0;
@@ -62,26 +49,17 @@ const CENTS_LIMIT: f32 = 20.0;
 /// disappears
 const CENTS_MIN_DISPLAY: f32 = 1.0 / 3.0;
 
-trait TouchRectFn {
-    fn event(&mut self, event_type: simple::event::MouseEventType, x: f32, y: f32);
-    fn point_inside(&self, x: f32, y: f32) -> bool;
-    fn paint(&mut self, app: &mut App);
-    fn tick(&mut self, _app: &mut App) {}
-    // Buttons need to know if the mouse has been released out of the
-    // objects area, so they can note it is no longer "pressed".
-    fn mouse_released(&mut self, _x: f32, _y: f32) {}
-    // Buttons, and TouchRects that contain buttons, implement this so
-    // than while "pressed" if mouse moves out, they can turn off the
-    // "colour_pressed" and turn that colour on if it moves in
-    fn mouse_at(&mut self, _x: f32, _y: f32) {}
-}
+use input::PointerEvent;
+use rect::{Align, Canvas, RectF, VAlign};
+use theme::*;
+use widget::{Scene, Widget};
 
 /// The tuner display
 type TunerDataMutex = Arc<Mutex<Option<TunerData>>>;
 #[derive(Debug)]
 struct TunerDisplay {
     kill_flag: Arc<AtomicBool>,
-    corners: [f32; 4],
+    bounds: RectF,
     this_handle: Option<JoinHandle<()>>,
     get_result_handle: Option<JoinHandle<()>>,
     tuner_data: TunerDataMutex,
@@ -131,10 +109,10 @@ impl TunerDisplay {
         });
         (handle, gr_handle, kill_flag_ret, tuner_data_ret)
     }
-    fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+    fn new(bounds: RectF) -> Self {
         let (handle, gr_handle, kill_flag, tuner_data) = Self::start_tuner();
         Self {
-            corners: [x, y, w, h],
+            bounds,
             this_handle: Some(handle),
             get_result_handle: Some(gr_handle),
             tuner_data,
@@ -142,12 +120,12 @@ impl TunerDisplay {
         }
     }
 }
-impl TouchRectFn for TunerDisplay {
-    fn tick(&mut self, app: &mut App) {
-        self.paint(app);
+impl Widget for TunerDisplay {
+    fn bounds(&self) -> RectF {
+        self.bounds
     }
-    fn event(&mut self, event_type: MouseEventType, _x: f32, _y: f32) {
-        if event_type == MouseEventType::Up {
+    fn on_pointer(&mut self, event: PointerEvent) {
+        if event.kind == MouseEventType::Up && self.bounds.contains(event.x, event.y) {
             let state = self.kill_flag.load(Ordering::SeqCst);
             let kill_flag_state = !state;
             self.kill_flag.store(kill_flag_state, Ordering::SeqCst);
@@ -167,178 +145,132 @@ impl TouchRectFn for TunerDisplay {
             }
         }
     }
-    fn point_inside(&self, x: f32, y: f32) -> bool {
-        point_inside_corners(x, y, self.corners)
-    }
-    // TunerDisplay
-    fn paint(&mut self, app: &mut App) {
-        let (x, y, w, h) = pixel_boundary(self.corners, app);
+    fn paint(&mut self, canvas: &mut Canvas) {
+        let bounds = self.bounds;
         let killed = self.kill_flag.load(Ordering::SeqCst);
         if killed {
-            // app.set_colour(&COLOUR_BLACK);
-            // let fr = Rect::new(x, y, w, h);
-            // app.fill_rect(fr);
-            let x = (self.corners[0] * app.width as f32) as i32;
-            let y = (self.corners[1] * app.height as f32) as i32;
-            let w = (self.corners[2] * app.width as f32) as u32;
-            let h = (self.corners[3] * app.height as f32) as u32;
-            for _ in 0..100 {
-                // Pick a random colour...
-                let c: f32 = random();
-                let c = (c * 4.0).trunc() as usize;
-                let colour = match c {
-                    0 => COLOUR_BLUE,
-                    1 => COLOUR_GREEN,
-                    2 => COLOUR_RED,
-                    3 => COLOUR_BLACK,
-                    _ => panic!("{c}"),
-                };
-                app.set_colour(&colour);
-
-                // A random pixel
-                let tx = (random::<f32>() * w as f32) as i32;
-                let ty = (random::<f32>() * h as f32) as i32;
-
-                // Fill it
-                let fr = Rect::new(tx + x, ty + y, 1, 1);
-                app.fill_rect(fr);
+            // Off: dimmed "tuner off" placeholder, no random noise
+            canvas.fill_rounded(bounds, 8.0, RECESSED);
+            canvas.text("TUNER OFF", bounds, FONT_SANS_BOLD, 18.0, TEXT_DIM, Align::Center, VAlign::Middle);
+            return;
+        }
+        match &*self.tuner_data.lock().unwrap() {
+            None => {
+                // No data to display yet.
+                canvas.fill_rounded(bounds, 8.0, RECESSED);
+                canvas.text("TUNER: NO SIGNAL", bounds, FONT_SANS_BOLD, 18.0, TEXT_DIM, Align::Center, VAlign::Middle);
             }
-        } else {
-            match &*self.tuner_data.lock().unwrap() {
-                None => {
-                    // No data to display yet.
-                    app.set_colour(&COLOUR_BLACK);
-                    let fr = Rect::new(x, y, w, h);
-                    app.fill_rect(fr);
+            Some(data) => {
+                // Got some data to display.
+                let (x, y, w, h) = (bounds.x, bounds.y, bounds.w, bounds.h);
+                canvas.fill_rounded(bounds, 8.0, WHITE);
+
+                // The bounding boxes
+                // Rectangle for note and rect for modifier
+                let ww = 2.0 * w / 3.0;
+                let hh = 2.0 * h / 3.0;
+                let margin = 5.0;
+                // The note letter
+                let note_rect = {
+                    let xx = x + margin;
+                    let yy = y + h / 3.0;
+                    RectF::new(xx, yy, ww, hh)
+                };
+                // The sharp symbol
+                let mod_rect = {
+                    let xx = x + w / 3.0;
+                    let yy = margin + y + h / 3.0 - hh / 2.0;
+                    RectF::new(xx, yy, ww, hh)
+                };
+                // The octave
+                let oct_rect = {
+                    let ww = w / 3.0;
+                    let hh = h / 3.0;
+                    RectF::new(x + margin, y + margin, ww, hh)
+                };
+                // The cents scale
+                let cents_rect = {
+                    let xx = x + w / 4.0;
+                    let yy = y;
+                    let hh = h;
+                    let ww = 3.0 * w / 4.0;
+                    RectF::new(xx, yy, ww, hh)
+                };
+                let tuner_note = data.note.clone();
+                let note: &str = match tuner_note {
+                    TunerNote::A | TunerNote::ASharp => "A",
+                    TunerNote::B => "B",
+                    TunerNote::C | TunerNote::CSharp => "C",
+                    TunerNote::D | TunerNote::DSharp => "D",
+                    TunerNote::E => "E",
+                    TunerNote::F | TunerNote::FSharp => "F",
+                    TunerNote::G | TunerNote::GSharp => "G",
+                };
+                let modifier = if tuner_note == TunerNote::A
+                    || tuner_note == TunerNote::B
+                    || tuner_note == TunerNote::C
+                    || tuner_note == TunerNote::D
+                    || tuner_note == TunerNote::E
+                    || tuner_note == TunerNote::F
+                    || tuner_note == TunerNote::G
+                {
+                    None
+                } else {
+                    Some("#")
+                };
+                let octave = data.octave;
+                let octave = if (0..=9).contains(&octave) {
+                    format!("{}", octave)
+                } else {
+                    "?".to_string()
+                };
+
+                let cents = data.cents_offset.round().clamp(-100.0, 100.0);
+
+                // The size of the bar that indicates if below or
+                // above tuned.
+                let cents_display_min = CENTS_MIN_DISPLAY * h;
+                let cents_display_max = h;
+                let hh = if cents.abs() > CENTS_LIMIT {
+                    // If cents.abs() > CENTS_LIMIT then it is 100% There is
+                    // no point distinguishing levels if worse than
+                    // that
+                    cents_display_max
+                } else if cents.abs() < CENTS_TOLERANCE {
+                    // The minimum that is displayed before it is "in tune"
+                    // Use about a third of the display
+                    cents_display_min
+                } else {
+                    // Linearly interpolate
+                    let numerator = cents.abs() - CENTS_TOLERANCE;
+                    let denominator = CENTS_LIMIT - CENTS_TOLERANCE;
+                    let proportion: f32 = numerator / denominator;
+                    // Calculate how much of the area available to fill with colour
+                    cents_display_min + proportion * (cents_display_max - cents_display_min)
+                } / 2.0; // It is two halves, so half the calculated size
+
+                if cents < -CENTS_TOLERANCE {
+                    // Flat: bottom half
+                    let y = cents_rect.center_y();
+                    canvas.fill(RectF::new(cents_rect.x, y, cents_rect.w, hh), WARN);
+                } else if cents > CENTS_TOLERANCE {
+                    // Sharp: top half
+                    let y = cents_rect.center_y() - hh;
+                    canvas.fill(RectF::new(cents_rect.x, y, cents_rect.w, hh), INFO);
+                } else {
+                    // In tune: a band across the middle
+                    let y = cents_rect.center_y() - hh;
+                    canvas.fill(RectF::new(cents_rect.x, y, cents_rect.w, 2.0 * hh), TUNE_OK);
                 }
-                Some(data) => {
-                    // Got some data to display.
 
-                    app.set_colour(&COLOUR_WHITE);
-                    app.fill_rect(Rect::new(x, y, w, h));
+                // Draw the octave
+                canvas.text(&octave, oct_rect, FONT_SERIF_BOLD, (oct_rect.h * 0.9).round(), BLACK, Align::Center, VAlign::Middle);
 
-                    // The bounding boxes
-                    // Rectangle for note and rect for modifier
-                    let ww = 2 * w / 3;
-                    let hh = 2 * h / 3;
-                    let margin = 5;
-                    // The note letter
-                    let note_rect = {
-                        let xx = x + margin;
-                        let yy = y + h as i32 / 3;
-                        Rect::new(xx, yy, ww, hh)
-                    };
-                    // The sharp symbol
-                    let mod_rect = {
-                        let xx = x + w as i32 / 3;
-                        let yy = margin + y + h as i32 / 3 - hh as i32 / 2;
-                        Rect::new(xx, yy, ww, hh)
-                    };
-                    // The octave
-                    let oct_rect = {
-                        let ww = w / 3;
-                        let hh = h / 3;
-                        Rect::new(x + margin, y + margin, ww, hh)
-                    };
-                    // The cents scale
-                    let cents_rect = {
-                        let xx = x + w as i32 / 4;
-                        let yy = y;
-                        let hh = h;
-                        let ww = 3 * w / 4;
-                        Rect::new(xx, yy, ww, hh)
-                    };
-                    let tuner_note = data.note.clone();
-                    let note: char = match tuner_note {
-                        TunerNote::A | TunerNote::ASharp => 'A',
-                        TunerNote::B => 'B',
-                        TunerNote::C | TunerNote::CSharp => 'C',
-                        TunerNote::D | TunerNote::DSharp => 'D',
-                        TunerNote::E => 'E',
-                        TunerNote::F | TunerNote::FSharp => 'F',
-                        TunerNote::G | TunerNote::GSharp => 'G',
-                    };
-                    let modifier = if tuner_note == TunerNote::A
-                        || tuner_note == TunerNote::B
-                        || tuner_note == TunerNote::C
-                        || tuner_note == TunerNote::D
-                        || tuner_note == TunerNote::E
-                        || tuner_note == TunerNote::F
-                        || tuner_note == TunerNote::G
-                    {
-                        None
-                    } else {
-                        Some('#')
-                    };
-                    let octave = data.octave;
-                    let octave = if (0..=9).contains(&octave) {
-                        (data.octave as u8 + 0x0030) as char
-                    } else {
-                        '?'
-                    };
+                // Draw the note
+                canvas.text(note, note_rect, FONT_SERIF_BOLD, note_rect.h * 0.9, BLACK, Align::Center, VAlign::Middle);
 
-                    let cents = data.cents_offset.round().clamp(-100.0, 100.0);
-
-                    // The size of the bar that indicates if below or
-                    // above tuned.
-                    let cents_display_min = CENTS_MIN_DISPLAY * h as f32;
-                    let cents_display_max = h as f32;
-                    let hh = if cents.abs() > CENTS_LIMIT {
-                        // If cents.abs() > CENTS_LIMIT then it is 100% There is
-                        // no point distinguishing levels if worse than
-                        // that
-                        cents_display_max
-                    } else if cents.abs() < CENTS_TOLERANCE {
-                        // The minimum that is displayed before it is "in tune"
-                        // Use about a third of the display
-                        cents_display_min
-                    } else {
-                        // Linearly interpolate
-
-                        // Proportion of visible area occupied
-                        let numerator = cents - CENTS_TOLERANCE;
-                        let denominator = CENTS_LIMIT - CENTS_TOLERANCE;
-                        let proportion: f32 = numerator / denominator;
-
-                        // Calculate how much of the area available to fill with colour
-                        cents_display_min + proportion * (cents_display_max - cents_display_min)
-                    } / 2.0; // It is two halves, so half the calculated size
-
-                    if cents < -CENTS_TOLERANCE {
-                        // Flat
-                        let x = cents_rect.x;
-                        let y = cents_rect.h / 2;
-                        let h = hh as u32;
-                        let w = cents_rect.w as u32;
-                        let fill_rect = Rect::new(x, y, w, h);
-                        app.set_colour(&COLOUR_RED);
-                        app.fill_rect(fill_rect);
-                    } else if cents > 10.0 {
-                        // Sharp
-                        let x = cents_rect.x;
-                        let y = cents_rect.height() as i32 / 2 - hh as i32;
-                        let h = hh as u32;
-                        let w = cents_rect.w as u32;
-                        let fill_rect = Rect::new(x, y, w, h);
-                        app.set_colour(&COLOUR_BLUE);
-                        app.fill_rect(fill_rect);
-                    } else {
-                        // In tune
-                        let fill_rect = Rect::new(x, y, w, h);
-                        app.set_colour(&COLOUR_GREEN);
-                        app.fill_rect(fill_rect);
-                    }
-
-                    // Draw the octave
-                    draw_char(&oct_rect, octave, app, &COLOUR_BLACK);
-
-                    // Draw the note
-                    draw_char(&note_rect, note, app, &COLOUR_BLACK);
-
-                    if let Some(m) = modifier {
-                        // Draw the modifier
-                        draw_char(&mod_rect, m, app, &COLOUR_BLACK);
-                    }
+                if let Some(m) = modifier {
+                    canvas.text(m, mod_rect, FONT_SERIF_BOLD, mod_rect.h * 0.7, BLACK, Align::Center, VAlign::Middle);
                 }
             }
         }
@@ -348,23 +280,16 @@ impl TouchRectFn for TunerDisplay {
 /// Button to mute the mixer
 #[derive(Debug)]
 struct MuteButton {
-    corners: [f32; 4],
-
-    colour_muted: [u8; 4],
-    colour_pressed: [u8; 4],
-    colour_unmuted: [u8; 4],
+    bounds: RectF,
     muted: bool,
     osc: Rc<OscSender>, // Shared OSC transmitter
     pressed: bool,
     mouse_in: bool,
 }
 impl MuteButton {
-    fn new(osc: Rc<OscSender>, x: f32, y: f32, w: f32, h: f32) -> Self {
+    fn new(osc: Rc<OscSender>, bounds: RectF) -> Self {
         Self {
-            corners: [x, y, w, h],
-            colour_muted: COLOUR_RED,
-            colour_unmuted: COLOUR_GREEN,
-            colour_pressed: COLOUR_BLUE,
+            bounds,
             pressed: false,
             muted: false,
             osc,
@@ -372,56 +297,49 @@ impl MuteButton {
         }
     }
 }
-impl TouchRectFn for MuteButton {
-    fn event(&mut self, event_type: MouseEventType, x: f32, y: f32) {
-        self.mouse_in = self.point_inside(x, y);
-        if event_type == MouseEventType::Up {
-            if self.pressed && self.mouse_in {
-                // Take action
-                self.muted = !self.muted;
-                let value = if self.muted { 0.0 } else { 1.0 };
-                let osc_msg = "/M/{}";
-                send_f32_osc(&self.osc, osc_msg, value);
+impl Widget for MuteButton {
+    fn bounds(&self) -> RectF {
+        self.bounds
+    }
+    fn on_pointer(&mut self, event: PointerEvent) {
+        self.mouse_in = self.bounds.contains(event.x, event.y);
+        match event.kind {
+            MouseEventType::Down => self.pressed = true,
+            MouseEventType::Up => {
+                if self.pressed && self.mouse_in {
+                    self.muted = !self.muted;
+                    let value = if self.muted { 0.0 } else { 1.0 };
+                    send_f32_osc(&self.osc, "/M/{}", value);
+                }
+                self.pressed = false;
             }
-            self.pressed = false;
-        } else if event_type == MouseEventType::Down {
-            self.pressed = true;
+            MouseEventType::Move => {}
         }
     }
-
-    // Mute button
-    fn paint(&mut self, app: &mut App) {
+    fn paint(&mut self, canvas: &mut Canvas) {
         let colour = if self.pressed && self.mouse_in {
-            self.colour_pressed
+            BUTTON_PRESSED
         } else if self.muted {
-            self.colour_muted
+            WARN
         } else {
-            self.colour_unmuted
+            GOOD
         };
-
-        app.set_colour(&colour);
-        let x = self.corners[0];
-        let y = self.corners[1];
-        let w = self.corners[2];
-        let h = self.corners[3];
-        let x = (x * app.width as f32) as i32;
-        let y = (y * app.height as f32) as i32;
-        let w = (w * app.width as f32) as u32;
-        let h = (h * app.height as f32) as u32;
-        let fill_rect = Rect::new(x, y, w, h);
-        app.fill_rect(fill_rect);
-    }
-    fn point_inside(&self, x: f32, y: f32) -> bool {
-        point_inside_corners(x, y, self.corners)
-    }
-
-    fn mouse_at(&mut self, x: f32, y: f32) {
-        self.mouse_in = self.point_inside(x, y);
-    }
-    fn mouse_released(&mut self, x: f32, y: f32) {
-        if self.pressed && !self.point_inside(x, y) {
-            self.pressed = false;
-        }
+        let text_colour = if self.pressed && self.mouse_in {
+            TEXT
+        } else {
+            TEXT_ON_ACCENT
+        };
+        let label = if self.muted { "MUTED" } else { "MUTE" };
+        canvas.fill_rounded(self.bounds, 8.0, colour);
+        canvas.text(
+            label,
+            self.bounds,
+            FONT_SANS_BOLD,
+            self.bounds.h * 0.42,
+            text_colour,
+            Align::Center,
+            VAlign::Middle,
+        );
     }
 }
 
@@ -429,16 +347,13 @@ impl TouchRectFn for MuteButton {
 /// subtract) a value
 #[derive(Debug)]
 struct AdjButton {
-    corners: [f32; 4],
-
-    colour: [u8; 4],
-    colour_pressed: [u8; 4],
+    bounds: RectF,
     pressed: bool,
     mouse_in: bool,
     target: Rc<SliderState>,
     value: ButtonIncrement, // Add (or subtract) this value
 }
-#[derive(PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq, Debug, Clone, Copy)]
 /// The values that can be added to the slider value
 enum ButtonIncrement {
     NegativeSmall,
@@ -455,111 +370,101 @@ impl ButtonIncrement {
             ButtonIncrement::PositiveBig => 10,
         }
     }
+    fn is_big(&self) -> bool {
+        matches!(self, ButtonIncrement::NegativeBig | ButtonIncrement::PositiveBig)
+    }
+    /// Label shown on the button
+    fn label(&self) -> &'static str {
+        match self {
+            ButtonIncrement::NegativeSmall => "\u{2212}1",
+            ButtonIncrement::PositiveSmall => "+1",
+            ButtonIncrement::NegativeBig => "\u{2212}10",
+            ButtonIncrement::PositiveBig => "+10",
+        }
+    }
 }
 impl AdjButton {
-    fn new(
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        value: ButtonIncrement,
-        target: Rc<SliderState>,
-    ) -> Self {
-        let colour: [u8; 4] = match value {
-            ButtonIncrement::NegativeSmall | ButtonIncrement::PositiveSmall => COLOUR_BLUE,
-            ButtonIncrement::NegativeBig | ButtonIncrement::PositiveBig => COLOUR_GREEN,
-        };
+    fn new(bounds: RectF, value: ButtonIncrement, target: Rc<SliderState>) -> Self {
         Self {
-            corners: [x, y, w, h],
+            bounds,
             value,
-            colour,
-            colour_pressed: COLOUR_RED,
             pressed: false,
             target,
             mouse_in: false,
         }
     }
+    fn contains(&self, x: f32, y: f32) -> bool {
+        self.bounds.contains(x, y)
+    }
+    /// Apply the increment to the shared slider state and notify the
+    /// mixer.  Returns the new value so the owning `Slider` can mirror it.
+    fn apply(&self) -> f32 {
+        let old_value = *self.target.value.borrow();
+        let new_value = (old_value + (self.value.value() as f32 / 127.0)).clamp(0.0, 1.0);
+        *self.target.value.borrow_mut() = new_value;
+        let osc_msg = format!("/v/{}", self.target.idx);
+        send_f32_osc(&self.target.osc, osc_msg.as_str(), new_value);
+        new_value
+    }
 }
-impl TouchRectFn for AdjButton {
-    fn event(&mut self, event_type: MouseEventType, x: f32, y: f32) {
-        self.mouse_in = self.point_inside(x, y);
-        if self.pressed && event_type == MouseEventType::Up {
-            if self.mouse_in {
-                let old_value = *self.target.value.borrow();
-                let new_value = old_value + (self.value.value() as f32 / 127.0);
-                let new_value = new_value.clamp(0.0, 1.0);
-                *self.target.value.borrow_mut() = new_value;
-                let osc_msg = format!("/v/{}", self.target.idx);
-                send_f32_osc(&self.target.osc, osc_msg.as_str(), new_value);
+impl AdjButton {
+    /// Pointer handling shared with the owning `Slider`: the slider
+    /// calls this so the value it paints stays in step with the shared
+    /// state.
+    fn pointer(&mut self, event: PointerEvent) -> Option<f32> {
+        self.mouse_in = self.contains(event.x, event.y);
+        match event.kind {
+            MouseEventType::Down => {
+                self.pressed = true;
+                None
             }
-            self.pressed = false;
-        } else if event_type == MouseEventType::Down {
-            self.pressed = true;
+            MouseEventType::Up => {
+                let result = if self.pressed && self.mouse_in {
+                    Some(self.apply())
+                } else {
+                    None
+                };
+                self.pressed = false;
+                result
+            }
+            MouseEventType::Move => None,
         }
     }
-
-    fn point_inside(&self, x: f32, y: f32) -> bool {
-        point_inside_corners(x, y, self.corners)
+}
+impl Widget for AdjButton {
+    fn bounds(&self) -> RectF {
+        self.bounds
     }
-
-    // AdjButton
-    fn paint(&mut self, app: &mut App) {
-        let w = self.corners[2];
-        let h = self.corners[3];
-        let x = self.corners[0];
-        let y = self.corners[1];
-        let x = (x * app.width as f32) as i32;
-        let y = (y * app.height as f32) as i32;
-        let w = (w * app.width as f32) as u32;
-        let h = (h * app.height as f32) as u32;
-        let fill_rect = Rect::new(x, y, w, h);
-        // For now plus/sub one is blue and plus/sub ten is green
-        if self.pressed && self.mouse_in {
-            app.set_colour(&self.colour_pressed);
+    fn on_pointer(&mut self, event: PointerEvent) {
+        // Standalone use (not currently placed in a scene): no owning
+        // slider, so only track the press state.
+        self.mouse_in = self.contains(event.x, event.y);
+        match event.kind {
+            MouseEventType::Down => self.pressed = true,
+            MouseEventType::Up => self.pressed = false,
+            MouseEventType::Move => {}
+        }
+    }
+    fn paint(&mut self, canvas: &mut Canvas) {
+        let active = self.pressed && self.mouse_in;
+        let colour = if active {
+            ACCENT
+        } else if self.value.is_big() {
+            theme::blend(BUTTON, ACCENT, 0.25)
         } else {
-            app.set_colour(&self.colour);
-        }
-        app.fill_rect(fill_rect);
-
-        // Draw a "-" or "+", thin or thick....
-        {
-            let thickness: usize = if self.value == ButtonIncrement::NegativeBig
-                || self.value == ButtonIncrement::PositiveBig
-            {
-                h as usize / 4
-            } else {
-                h as usize / 8
-            };
-
-            let y1 = y + (h / 2) as i32 - (thickness as i32 / 2);
-            let x1 = x + (w / 2) as i32 - (thickness as i32 / 2);
-
-            let plus = matches!(
-                self.value,
-                ButtonIncrement::PositiveSmall | ButtonIncrement::PositiveBig
-            );
-
-            app.set_colour(&COLOUR_BLACK);
-            if plus {
-                // Vertical
-                let rect = Rect::new(x1, y, thickness as u32, h);
-                app.fill_rect(rect);
-            }
-
-            // horizontal
-            let diff_h = w.saturating_sub(h); // Make horizontal same as vertical
-            let rect = Rect::new(x + diff_h as i32 / 2, y1, w - diff_h, thickness as u32);
-            app.fill_rect(rect);
-        }
-    }
-
-    fn mouse_at(&mut self, x: f32, y: f32) {
-        self.mouse_in = self.point_inside(x, y);
-    }
-    fn mouse_released(&mut self, x: f32, y: f32) {
-        if self.pressed && !self.point_inside(x, y) {
-            self.pressed = false;
-        }
+            BUTTON
+        };
+        let text_colour = if active { TEXT_ON_ACCENT } else { TEXT };
+        canvas.fill_rounded(self.bounds, 6.0, colour);
+        canvas.text(
+            self.value.label(),
+            self.bounds,
+            FONT_SANS_BOLD,
+            (self.bounds.h * 0.55).min(self.bounds.w * 0.42),
+            text_colour,
+            Align::Center,
+            VAlign::Middle,
+        );
     }
 }
 
@@ -581,10 +486,12 @@ impl SliderState {
 }
 
 /// Adjusting one parameter.  Herein this controls the volume of one
-/// effect One slider per effect.
+/// effect.  One slider per effect.
 #[derive(Debug)]
 struct Slider {
-    corners: [f32; 4],
+    bounds: RectF,
+    track: RectF,
+    value: f32,
 
     // Graphical widgets
     add_one: AdjButton,
@@ -592,17 +499,23 @@ struct Slider {
     sub_one: AdjButton,
     sub_ten: AdjButton,
 
-    // Value displayed
-    slider_state: Rc<SliderState>,
-
     // The index of the slider that identifies it and the flag to set
     // when selected.  This is shared with `main` so sliders can be
     // selected externally
     idx_selected: Rc<RefCell<IdxSelected>>,
 
-    // `w_f` is width factor.  If it is 1.0 there is no space
-    // between sliders
-    w_f: f32,
+    // Which sub-control is captured by the current pointer press, if any
+    captured: Option<SliderPart>,
+    // Pointer is inside the track while pressed (visual feedback)
+    dragging: bool,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SliderPart {
+    Track,
+    AddOne,
+    AddTen,
+    SubOne,
+    SubTen,
 }
 /// Hold the selected state of [Slider].  TODO: Conceptually only one
 /// [Slider] can be selected at a time - that is the "active effect".
@@ -613,34 +526,28 @@ struct IdxSelected {
     idx: u8,
     selected: bool,
 }
-#[allow(clippy::too_many_arguments)]
 impl Slider {
     fn new(
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
+        bounds: RectF,
         margin: f32,
-        w_f: f32,
         value: f32,
         idx: u8,
         osc: Rc<OscSender>,
     ) -> Self {
-        // default to not selected
         let idx_selected = Rc::new(RefCell::new(IdxSelected {
             idx,
             selected: false,
         }));
 
-        // Calculate the positions of the buttons.  The buttons for
-        // adding go on top, the buttons for subtracting at the
-        // bottom.  The buttons for one on left, ten on right
-        let but_one_x: f32 = x - w / 2.0;
-        let but_ten_x: f32 = x;
-        let but_h = (h + 2.0 * margin) * margin;
-        let but_w = w / 2.0;
-        let but_add_y = y - but_h;
-        let but_sub_y = y + h;
+        // Buttons for adding on top, subtracting at the bottom; +1/-1
+        // on the left, +10/-10 on the right.  The track is the area
+        // between them.
+        let but_h = ((bounds.h * margin) * 0.75).max(28.0);
+        let (top, rest) = bounds.split_top(but_h);
+        let (track, bottom) = rest.split_bottom(but_h);
+        let (top_l, top_r) = top.split_left(top.w / 2.0);
+        let (bot_l, bot_r) = bottom.split_left(bottom.w / 2.0);
+        let gap = 4.0;
 
         // Initialise the mixer settings
         let osc_msg = format!("/v/{}", idx);
@@ -650,50 +557,39 @@ impl Slider {
             );
         }
 
-        let slider_value = SliderState::new(osc, value, idx);
-        let slider_value = Rc::new(slider_value);
+        let slider_value = Rc::new(SliderState::new(osc, value, idx));
         let add_one = AdjButton::new(
-            but_one_x,
-            but_add_y,
-            but_w,
-            but_h,
+            top_l.inset(gap),
             ButtonIncrement::PositiveSmall,
             Rc::clone(&slider_value),
         );
         let add_ten = AdjButton::new(
-            but_ten_x,
-            but_add_y,
-            but_w,
-            but_h,
+            top_r.inset(gap),
             ButtonIncrement::PositiveBig,
             Rc::clone(&slider_value),
         );
         let sub_one = AdjButton::new(
-            but_one_x,
-            but_sub_y,
-            but_w,
-            but_h,
+            bot_l.inset(gap),
             ButtonIncrement::NegativeSmall,
             Rc::clone(&slider_value),
         );
         let sub_ten = AdjButton::new(
-            but_ten_x,
-            but_sub_y,
-            but_w,
-            but_h,
+            bot_r.inset(gap),
             ButtonIncrement::NegativeBig,
             Rc::clone(&slider_value),
         );
 
         Self {
-            corners: [x, y, w, h],
-            slider_state: slider_value,
-            idx_selected,
-            w_f,
+            bounds,
+            track,
+            value,
             add_one,
             add_ten,
             sub_one,
             sub_ten,
+            idx_selected,
+            captured: None,
+            dragging: false,
         }
     }
 
@@ -701,117 +597,157 @@ impl Slider {
         self.idx_selected.borrow_mut().selected = selected;
     }
 
-    fn point_inside_slider(&self, x: f32, y: f32) -> bool {
-        let w = self.corners[2] * self.w_f;
-        let h = self.corners[3];
-        let l = self.corners[0] - w / 2.0;
-        let t = self.corners[1];
-        x > l && x <= l + w && y > t && y <= t + h
+    fn is_selected(&self) -> bool {
+        self.idx_selected.borrow().selected
     }
 
-    fn handle_click(&mut self, _x: f32, y: f32) {
-        // 127 states for `value`.  MIDI
-        let value = *self.slider_state.value.borrow();
-        let height = self.corners[3];
-        let cnr_y = self.corners[1];
-        let mouse_v = (1.0 - (y - cnr_y) / height).clamp(0.0, 1.0);
-        let delta_v = mouse_v - value;
-        let new_v = (value + delta_v / 2.0).clamp(0.0, 1.0);
-        let osc_msg = format!("/v/{}", self.slider_state.idx);
-        send_f32_osc(&self.slider_state.osc, &osc_msg, new_v);
-        *self.slider_state.value.borrow_mut() = new_v;
+    /// Width of the painted/hit-tested track column, centred in `track`
+    fn track_column(&self) -> RectF {
+        let w = (self.track.w * 0.42).max(24.0);
+        RectF::new(
+            self.track.center_x() - w / 2.0,
+            self.track.y,
+            w,
+            self.track.h,
+        )
+    }
+
+    /// Map a pointer y to a slider value (0 bottom .. 1 top), clamped
+    fn value_at(&self, y: f32) -> f32 {
+        let col = self.track_column();
+        (1.0 - (y - col.y) / col.h).clamp(0.0, 1.0)
+    }
+
+    /// Press on the track: jump the value to where the finger is
+    fn handle_press(&mut self, y: f32) {
+        let new_v = self.value_at(y);
+        self.value = new_v;
+        *self.slider_state().value.borrow_mut() = new_v;
+        let osc_msg = format!("/v/{}", self.slider_state().idx);
+        send_f32_osc(&self.slider_state().osc, &osc_msg, new_v);
+    }
+
+    fn slider_state(&self) -> &SliderState {
+        &self.add_one.target
+    }
+
+    /// Deliver an event for `part` to the matching sub-control
+    fn dispatch(&mut self, part: SliderPart, event: PointerEvent) {
+        let new_value = match part {
+            SliderPart::Track => {
+                if event.kind == MouseEventType::Down {
+                    self.dragging = true;
+                }
+                self.handle_press(event.y);
+                None
+            }
+            SliderPart::AddOne => self.add_one.pointer(event),
+            SliderPart::AddTen => self.add_ten.pointer(event),
+            SliderPart::SubOne => self.sub_one.pointer(event),
+            SliderPart::SubTen => self.sub_ten.pointer(event),
+        };
+        if let Some(v) = new_value {
+            self.value = v;
+        }
+    }
+
+    fn part_at(&self, x: f32, y: f32) -> Option<SliderPart> {
+        if self.add_one.bounds.contains(x, y) {
+            Some(SliderPart::AddOne)
+        } else if self.add_ten.bounds.contains(x, y) {
+            Some(SliderPart::AddTen)
+        } else if self.sub_one.bounds.contains(x, y) {
+            Some(SliderPart::SubOne)
+        } else if self.sub_ten.bounds.contains(x, y) {
+            Some(SliderPart::SubTen)
+        } else if self.track_column().contains(x, y) {
+            Some(SliderPart::Track)
+        } else {
+            None
+        }
     }
 }
-impl TouchRectFn for Slider {
-    fn event(&mut self, event_type: MouseEventType, x: f32, y: f32) {
-        // Set this if a button handles this, so the slider itself
-        // does not move the thumb towards the mouse event
-        let mut handled = false;
+impl Widget for Slider {
+    fn bounds(&self) -> RectF {
+        self.bounds
+    }
 
-        // send to buttons
-        for b in [
-            &mut self.add_one,
-            &mut self.add_ten,
-            &mut self.sub_one,
-            &mut self.sub_ten,
-        ] {
-            if b.point_inside(x, y) {
-                b.event(event_type, x, y);
-                handled = true;
+    fn on_pointer(&mut self, event: PointerEvent) {
+        match event.kind {
+            MouseEventType::Down => {
+                if let Some(part) = self.part_at(event.x, event.y) {
+                    self.captured = Some(part);
+                    self.dispatch(part, event);
+                }
+            }
+            MouseEventType::Move => {
+                if let Some(part) = self.captured {
+                    self.dispatch(part, event);
+                }
+                // A captured press that has wandered off the track
+                // ends the drag, but keeps the capture until Up.
+                if self.captured == Some(SliderPart::Track) {
+                    self.dragging = self.track_column().contains(event.x, event.y);
+                }
+            }
+            MouseEventType::Up => {
+                if let Some(part) = self.captured {
+                    if part == SliderPart::Track && self.track_column().contains(event.x, event.y) {
+                        self.handle_press(event.y);
+                    }
+                    self.dispatch(part, event);
+                    self.dragging = false;
+                }
+                self.captured = None;
             }
         }
-
-        if !handled && event_type == MouseEventType::Up && self.point_inside_slider(x, y) {
-            self.handle_click(x, y);
-        }
     }
 
-    /// Check slider and buttons
-    fn point_inside(&self, x: f32, y: f32) -> bool {
-        let r1 = self.point_inside_slider(x, y);
-        let r2 = self.add_one.point_inside(x, y);
-        let r3 = self.add_ten.point_inside(x, y);
-        let r4 = self.sub_one.point_inside(x, y);
-        let r5 = self.sub_ten.point_inside(x, y);
-        r1 || r2 || r3 || r4 || r5
-    }
+    fn paint(&mut self, canvas: &mut Canvas) {
+        let theme = canvas.theme();
+        let selected = self.is_selected();
 
-    fn paint(&mut self, app: &mut App) {
-        // Paint the background
-        {
-            let w = self.corners[2] * self.w_f;
-            let h = self.corners[3];
-            let x = self.corners[0] - w / 2.0;
-            let y = self.corners[1];
-
-            let x = (x * app.width as f32) as i32;
-            let y = (y * app.height as f32) as i32;
-            let w = (w * app.width as f32) as u32;
-            let h = (h * app.height as f32) as u32;
-            let fill_rect = Rect::new(x, y, w, h);
-            let selected: bool = self.idx_selected.borrow().selected;
-            if selected {
-                app.set_colour(&COLOUR_SELECTED);
-            } else {
-                app.set_colour(&COLOUR_UNSELECTED);
-            }
-            app.fill_rect(fill_rect);
+        // Card background
+        canvas.fill_rounded(self.bounds, theme.radius(), if selected { PANEL } else { BAR_BG });
+        if selected {
+            // Double-width outline so the selection is obvious on a
+            // dim stage
+            canvas.stroke_rounded(self.bounds, theme.radius(), ACCENT);
+            canvas.stroke_rounded(self.bounds.inset(1.0), (theme.radius() - 1.0).max(0.0), ACCENT);
         }
 
-        // Paint the buttons
-        self.add_one.paint(app);
-        self.add_ten.paint(app);
-        self.sub_one.paint(app);
-        self.sub_ten.paint(app);
+        // Track recess
+        let col = self.track_column();
+        canvas.fill_rounded(col, col.w / 2.0, RECESSED);
 
-        // Paint the value indicator
-        {
-            let x = self.corners[0] - self.corners[2] / 2.0;
-            let y = self.corners[1] + self.corners[3] * (1.0 - *self.slider_state.value.borrow());
-            // let y = 1.0 - y;
-            let w = self.corners[2];
-
-            let x = (x * app.width as f32) as i32;
-            let y = (y * app.height as f32) as i32;
-            let w = (w * app.width as f32) as u32;
-            let h = 2;
-            let rect = Rect::new(x, y, w, h);
-            app.set_colour(&COLOUR_THUMB);
-            app.fill_rect(rect);
+        // Filled portion up to the value
+        let v = self.value.clamp(0.0, 1.0);
+        let fill_top = col.y + col.h * (1.0 - v);
+        let fill = RectF::new(col.x, fill_top, col.w, col.bottom() - fill_top);
+        if fill.h > 0.0 {
+            canvas.fill_rounded(fill, col.w / 2.0, theme::blend(RECESSED, ACCENT, if selected { 0.55 } else { 0.30 }));
         }
-    }
 
-    fn mouse_at(&mut self, x: f32, y: f32) {
-        self.add_one.mouse_at(x, y);
-        self.add_ten.mouse_at(x, y);
-        self.sub_one.mouse_at(x, y);
-        self.sub_ten.mouse_at(x, y);
-    }
-    fn mouse_released(&mut self, x: f32, y: f32) {
-        self.add_one.mouse_released(x, y);
-        self.add_ten.mouse_released(x, y);
-        self.sub_one.mouse_released(x, y);
-        self.sub_ten.mouse_released(x, y);
+        // Thumb
+        let thumb_h = (col.h * 0.06).clamp(10.0, 22.0) * if selected || self.dragging { 1.25 } else { 1.0 };
+        let thumb = RectF::new(col.x - 3.0, fill_top - thumb_h / 2.0, col.w + 6.0, thumb_h);
+        canvas.fill_rounded(
+            thumb,
+            thumb_h / 2.0,
+            if self.dragging { WHITE } else if selected { ACCENT } else { BUTTON_PRESSED },
+        );
+
+        // Tick marks at 25/50/75 %
+        for f in [0.25, 0.5, 0.75] {
+            let y = col.y + col.h * (1.0 - f);
+            canvas.fill(RectF::new(col.right() + 4.0, y, 8.0, 1.0), BORDER);
+        }
+
+        // Buttons
+        self.add_one.paint(canvas);
+        self.add_ten.paint(canvas);
+        self.sub_one.paint(canvas);
+        self.sub_ten.paint(canvas);
     }
 }
 
@@ -819,175 +755,169 @@ impl TouchRectFn for Slider {
 /// Holder for the sliders that represent the volume (and selected
 /// state) of each effect.
 struct EffectContainer {
-    corners: [f32; 4],
+    bounds: RectF,
 
     pedal_state: PedalState,
     sliders: Vec<Slider>,
     state_rx: Receiver<PedalState>,
+    dirty: bool,
+    initialised: bool,
 }
 impl EffectContainer {
-    fn new(pedal_state: PedalState, sliders: Vec<Slider>, x: f32, y: f32, w: f32, h: f32) -> Self {
+    fn new(
+        pedal_state: PedalState,
+        sliders: Vec<Slider>,
+        bounds: RectF,
+    ) -> Self {
         let (state_tx, state_rx) = channel();
         let _jh = monitor_pedal_state(state_tx.clone(), pedal_state.clone());
         Self {
             pedal_state,
             sliders,
-            corners: [x, y, w, h],
+            bounds,
             state_rx,
-            //state_tx,
+            dirty: false,
+            initialised: false,
         }
     }
-    fn init(&self) {}
+
+    /// The slider under a point, if any
+    fn part_at(&self, x: f32, y: f32) -> Option<usize> {
+        self.sliders
+            .iter()
+            .position(|s| s.part_at(x, y).is_some())
+    }
 }
-impl TouchRectFn for EffectContainer {
-    fn event(&mut self, event_type: MouseEventType, x: f32, y: f32) {
-        // Pass to sliders
+impl Widget for EffectContainer {
+    fn bounds(&self) -> RectF {
+        self.bounds
+    }
+
+    fn on_pointer(&mut self, event: PointerEvent) {
+        // Find the slider owning the captured part (or the one under
+        // the pointer on Down) and forward the event to it.
+        let target = self
+            .sliders
+            .iter()
+            .position(|s| s.captured.is_some())
+            .or_else(|| self.part_at(event.x, event.y));
+        if let Some(i) = target {
+            self.sliders[i].on_pointer(event);
+            self.dirty = true;
+        }
+    }
+
+    fn paint(&mut self, canvas: &mut Canvas) {
+        canvas.fill(self.bounds, BG);
+        for s in self.sliders.iter_mut() {
+            s.paint(canvas);
+        }
+    }
+
+    fn update(&mut self, _canvas: &mut Canvas) -> bool {
         let mut dirty = false;
-        for s in self.sliders.iter_mut() {
-            if s.point_inside(x, y) {
-                s.event(event_type, x, y);
-                dirty = true;
-                break;
-            }
-        }
-        if dirty {}
-    }
-
-    fn point_inside(&self, x: f32, y: f32) -> bool {
-        point_inside_corners(x, y, self.corners)
-    }
-
-    fn paint(&mut self, app: &mut App) {
-        // Paint the background
-        let x = self.corners[0];
-        let y = self.corners[1];
-        let w = self.corners[2];
-        let h = self.corners[3];
-        let x = (x * app.width as f32) as i32;
-        let y = (y * app.height as f32) as i32;
-        let w = (w * app.width as f32) as u32;
-        let h = (h * app.height as f32) as u32;
-        let fill_area = simple::Rect::new(x, y, w, h);
-        app.set_colour(&COLOUR_BACKGROUND);
-        app.fill_rect(fill_area);
-
-        for s in self.sliders.iter_mut() {
-            s.paint(app);
-        }
-    }
-
-    fn tick(&mut self, app: &mut App) {
-        // Do two things every tick
-        // 1. Check if the selected channel has changed.
-        // 2. Check if the volume on any slider has changed
-        let mut selected_slider: Option<u8> = self.pedal_state.selected;
-        {
-            // Thing 1: selected channel
-            let mut dirty = false;
-            if let Ok(r_state) = self.state_rx.try_recv() {
-                let new_selected_slider = r_state.selected;
-                if new_selected_slider != selected_slider {
-                    selected_slider = new_selected_slider;
-                    dirty = true;
-                }
-                for s in self.sliders.iter_mut() {
-                    let idx = s.idx_selected.borrow().idx;
-
-                    let old_selected = s.idx_selected.borrow().selected;
-                    let new_selected = if r_state.selected.is_some() {
-                        r_state.selected.as_ref().unwrap() == &idx
-                    } else {
-                        false
-                    };
-                    s.select(new_selected);
-                    if old_selected != new_selected {
-                        dirty = true;
-                    }
-                }
-            }
-            if dirty {
-                self.pedal_state.selected = selected_slider;
-                self.paint(app);
-            }
-        }
-        {
-            // Thing 2: volume
-            let mut dirty = false;
+        // 0. On the first update, sync the selection with the state we
+        // were given (the monitor only sends changes).
+        if !self.initialised {
+            self.initialised = true;
             for s in self.sliders.iter() {
                 let idx = s.idx_selected.borrow().idx;
-                let value = *s.slider_state.value.borrow();
-                if let Some(choice) = self.pedal_state.choices.iter_mut().find(|x| x.0 == idx) {
-                    const EPSILON: f32 = 0.00000001;
-                    if (choice.1 - value).abs() > EPSILON {
-                        choice.1 = value;
-                        dirty = true;
-                        break;
-                    }
-                } else {
-                    // The pedal cannot be found
-                    panic!(
-                        "Error gui: In EffectMixer.tick slider {idx} could not be found in the PedalState: {:?}",
-                        self.pedal_state
-                    );
+                s.select(self.pedal_state.selected == Some(idx));
+            }
+        }
+        // 1. Check if the selected channel has changed.
+        if let Ok(r_state) = self.state_rx.try_recv() {
+            let new_selected_slider = r_state.selected;
+            if new_selected_slider != self.pedal_state.selected {
+                dirty = true;
+            }
+            for s in self.sliders.iter() {
+                let idx = s.idx_selected.borrow().idx;
+                let old_selected = s.idx_selected.borrow().selected;
+                let new_selected = new_selected_slider == Some(idx);
+                s.select(new_selected);
+                if old_selected != new_selected {
+                    dirty = true;
                 }
             }
-            if dirty && let Err(err) = write_state(&self.pedal_state, &pedals_dir()) {
+            self.pedal_state.selected = new_selected_slider;
+        }
+        // 2. Check if the volume on any slider has changed
+        let mut volume_dirty = false;
+        for s in self.sliders.iter() {
+            let idx = s.idx_selected.borrow().idx;
+            let value = s.value;
+            if let Some(choice) = self.pedal_state.choices.iter_mut().find(|x| x.0 == idx) {
+                const EPSILON: f32 = 0.00000001;
+                if (choice.1 - value).abs() > EPSILON {
+                    choice.1 = value;
+                    volume_dirty = true;
+                }
+            } else {
+                // The pedal cannot be found
+                eprintln!(
+                    "Error gui: In EffectContainer.update slider {idx} could not be found in the PedalState: {:?}",
+                    self.pedal_state
+                );
+            }
+        }
+        if volume_dirty {
+            dirty = true;
+            if let Err(err) = write_state(&self.pedal_state, &pedals_dir()) {
                 eprintln!("Error gui:  Cannot write state: {err}");
             }
         }
-    }
-
-    fn mouse_at(&mut self, x: f32, y: f32) {
-        for s in self.sliders.iter_mut() {
-            s.mouse_at(x, y);
-        }
-    }
-    fn mouse_released(&mut self, x: f32, y: f32) {
-        for s in self.sliders.iter_mut() {
-            s.mouse_released(x, y);
-        }
+        // Always report dirty while the user is interacting so the
+        // screen stays live even if state writes lag
+        dirty |= self.dirty;
+        self.dirty = false;
+        dirty
     }
 }
 
 /// The "button" that switches between `EditMode` where the pedal has
 /// no effect and the web interface is offered for adjusting pedal
-/// parameters adn `LiveMode` where the pedlal does have an efect and
+/// parameters and `LiveMode` where the pedal does have an effect and
 /// the web interface is turned off
 struct MainCommandRect {
-    /// RGBA
-    state_colour: [u8; 4],
-    not_state_colour: [u8; 4],
+    bounds: RectF,
     /// Name of an external function that one argument: `state`.
     /// Starts `mod-ui` or `qzn3t`
     command: String,
-    /// x,y,w,h in 0..1
-    corners: [f32; 4],
     /// True when mouse is pressed
     pressed: bool,
     /// This is effectively a toggle
     mode: CommandMode,
     /// If there are errors `valid` is false
     valid: bool,
-    // jh: JoinHandle<()>,
-    qzn3t_beacon: Arc<AtomicBool>,
     // True when the mouse pointer is in the button
     mouse_in: bool,
     // When the MIDI driver was last checked
     last_checked: Option<Instant>,
+    // True while the mode-switch command runs on a worker thread
+    busy: bool,
+    // Receives the result of the worker thread
+    pending: Option<Receiver<bool>>,
+    // Result of the last mode switch (false = failed)
+    last_ok: bool,
 }
 /// How often to re-check whether the MIDI driver is running
 const BEACON_INTERVAL: Duration = Duration::from_secs(1);
 impl MainCommandRect {
-    /// This runs the command from MainTouchRect.  The command takes
-    /// one `bool` argument.  If `true` it will run `qzn3t` otherwise
-    /// it runs `mod-ui`.  It returns `true` if the comand succeeded,
-    /// `false` otherwise
-    fn run_command(&mut self) -> bool {
-        let command = self.command.as_str();
-        let argument = match self.mode {
+    /// Argument passed to the command for a mode
+    fn argument(mode: CommandMode) -> &'static str {
+        match mode {
             CommandMode::EditMode => "false",
             CommandMode::LiveMode => "true",
-        };
+        }
+    }
+
+    /// Run the command synchronously (used once at start-up).  The
+    /// command takes one `bool` argument: `true` runs `qzn3t`,
+    /// `false` runs `mod-ui`.
+    fn run_command(&mut self) -> bool {
+        let command = self.command.as_str();
+        let argument = Self::argument(self.mode);
         self.valid = match std::process::Command::new(command).arg(argument).status() {
             Ok(s) => {
                 eprintln!(
@@ -1004,196 +934,166 @@ impl MainCommandRect {
         self.valid
     }
 
-    fn new(width: f32, height: f32, command: String) -> Self {
+    /// Run the command for `self.mode` on a worker thread so the UI does
+    /// not stall while `mod-ui` starting/stopping takes a second or more.
+    fn start_command(&mut self) {
+        if self.busy {
+            return;
+        }
+        let command = self.command.clone();
+        let argument = Self::argument(self.mode).to_string();
+        let (tx, rx) = channel();
+        thread::spawn(move || {
+            let ok = match std::process::Command::new(&command).arg(&argument).status() {
+                Ok(s) => {
+                    eprintln!(
+                        "DBG qzn3t_gui: Run command: {command} Ok.  Arg: {argument}: Success: {}",
+                        s.success(),
+                    );
+                    s.success()
+                }
+                Err(err) => {
+                    eprintln!("Error qzn3t_gui: Run command Err {argument}: {err:?}");
+                    false
+                }
+            };
+            let _ = tx.send(ok);
+        });
+        self.pending = Some(rx);
+        self.busy = true;
+    }
+
+    fn new(bounds: RectF, command: String) -> Self {
         Self {
-            corners: [0.0, 0.0, width, height],
+            bounds,
             pressed: false,
-            state_colour: [255, 0, 0, 255],
-            not_state_colour: [0, 0, 255, 255],
             command,
             mode: CommandMode::LiveMode,
             valid: true,
-            qzn3t_beacon: Arc::new(AtomicBool::new(false)),
             mouse_in: false,
             last_checked: None,
+            busy: false,
+            pending: None,
+            last_ok: true,
         }
     }
 
     /// Re-check whether the MIDI driver is running, at most once per
-    /// `BEACON_INTERVAL`, and update `valid` / `qzn3t_beacon`.
+    /// `BEACON_INTERVAL`, and update `valid`.
     fn check_beacon(&mut self) {
         let due = self
             .last_checked
             .is_none_or(|t| t.elapsed() >= BEACON_INTERVAL);
         if due {
-            let running = qzn3t_running();
-            self.qzn3t_beacon.store(running, Ordering::Relaxed);
-            self.valid = running;
+            self.valid = qzn3t_running();
             self.last_checked = Some(Instant::now());
         }
     }
 }
-impl TouchRectFn for MainCommandRect {
+impl Widget for MainCommandRect {
+    fn bounds(&self) -> RectF {
+        self.bounds
+    }
     /// Touch events toggle between `mod-ui` and `qzn3t`
-    fn event(&mut self, event_type: MouseEventType, x: f32, y: f32) {
-        match event_type {
+    fn on_pointer(&mut self, event: PointerEvent) {
+        self.mouse_in = self.bounds.contains(event.x, event.y);
+        match event.kind {
+            MouseEventType::Down => self.pressed = true,
             MouseEventType::Up => {
-                // Check: Is point inside tested up the stack?
-                if self.point_inside(x, y) && self.pressed {
-                    // Released. Take action
-                    let dbg_state = self.mode.clone();
+                if self.mouse_in && self.pressed && !self.busy {
+                    let dbg_state = self.mode;
                     self.mode = match self.mode {
                         CommandMode::EditMode => CommandMode::LiveMode,
                         CommandMode::LiveMode => CommandMode::EditMode,
                     };
-                    self.run_command();
                     eprintln!(
                         "DBG gui qzn3t_gui: BoolCommandRect State change: {dbg_state:?} -> {:?}",
                         self.mode
                     );
+                    self.start_command();
                 }
-
                 self.pressed = false;
             }
-            MouseEventType::Down => self.pressed = true,
-            MouseEventType::Move => (),
+            MouseEventType::Move => {}
         }
     }
-    fn point_inside(&self, x: f32, y: f32) -> bool {
-        point_inside_corners(x, y, self.corners)
-    }
-
-    // MainCommandRect
-    fn paint(&mut self, app: &mut App) {
-        let valid = match self.mode {
-            CommandMode::LiveMode => self.valid,
-            CommandMode::EditMode => true,
-        };
-
-        let colour: [u8; 4] = if self.mouse_in && self.pressed {
-            COLOUR_BLACK
-        } else {
-            match self.mode {
-                CommandMode::LiveMode => self.state_colour,
-                CommandMode::EditMode => self.not_state_colour,
-            }
-        };
-
-        // The dimensions of the button
-        let x = self.corners[0];
-        let y = self.corners[1];
-        let w = self.corners[2];
-        let h = self.corners[3];
-        let x = (x * app.width as f32) as i32;
-        let y = (y * app.height as f32) as i32;
-        let w = (w * app.width as f32) as u32;
-        let h = (h * app.height as f32) as u32;
-
-        let fill_area = simple::Rect::new(x, y, w, h);
-        if valid {
-            app.set_colour(&colour);
-            app.fill_rect(fill_area);
-        } else {
-            // Invalid state. A cross of colour
-            app.set_colour(&COLOUR_BLACK);
-            app.fill_rect(fill_area);
-
-            // Make the cross
-            app.set_colour(&colour);
-
-            // Adjustment factor.  Increase this to make the cross
-            // (that indicates invalid) skinnier. Too skinney and the
-            // cross will disappear
-            let adj: usize = 3;
-
-            // Horizontal
-            // `x` and `w` constant
-            // adjust `y` and `h`
-            {
-                let y = y + (h as i32 / 2) - h as i32 / (adj as i32 * 2);
-                let h = h / adj as u32;
-                let fill_area = simple::Rect::new(x, y, w, h);
-                app.fill_rect(fill_area);
-            }
-
-            // Vertical
-            // `y` and `h` constant
-            // Adjust `x` and `w`
-            {
-                let x = x + (w as i32 / 2) - w as i32 / (adj as i32 * 2);
-                let w = w / adj as u32;
-                let fill_area = simple::Rect::new(x, y, w, h);
-                app.fill_rect(fill_area);
-            }
-        };
-    }
-    fn tick(&mut self, app: &mut App) {
+    fn update(&mut self, _canvas: &mut Canvas) -> bool {
         self.check_beacon();
-        self.paint(app);
-    }
-
-    fn mouse_at(&mut self, x: f32, y: f32) {
-        self.mouse_in = self.point_inside(x, y);
-    }
-    fn mouse_released(&mut self, x: f32, y: f32) {
-        if self.pressed && !self.point_inside(x, y) {
-            self.pressed = false;
+        let mut changed = false;
+        if let Some(rx) = self.pending.take() {
+            match rx.try_recv() {
+                Ok(ok) => {
+                    self.last_ok = ok;
+                    self.busy = false;
+                    if !ok {
+                        eprintln!("Error qzn3t_gui: Mode switch to {:?} failed", self.mode);
+                        // Fall back to the previous mode so the label
+                        // matches what is actually running
+                        self.mode = match self.mode {
+                            CommandMode::EditMode => CommandMode::LiveMode,
+                            CommandMode::LiveMode => CommandMode::EditMode,
+                        };
+                    }
+                    changed = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    // Still running
+                    self.pending = Some(rx);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.busy = false;
+                    self.last_ok = false;
+                    changed = true;
+                }
+            }
         }
+        changed || self.busy
+    }
+    fn paint(&mut self, canvas: &mut Canvas) {
+        let live = matches!(self.mode, CommandMode::LiveMode);
+        let valid = !live || self.valid;
+        let active = self.mouse_in && self.pressed;
+        let colour = if active {
+            BUTTON_PRESSED
+        } else if live {
+            WARN
+        } else {
+            INFO
+        };
+        let text_colour = if active {
+            TEXT
+        } else {
+            TEXT_ON_ACCENT
+        };
+        canvas.fill_rounded(self.bounds, 8.0, colour);
+        let label = if self.busy {
+            "BUSY..."
+        } else if !self.last_ok {
+            "MODE FAILED"
+        } else {
+            match (live, valid) {
+                (true, true) => "LIVE",
+                (true, false) => "LIVE (MIDI ?)",
+                (false, _) => "EDIT",
+            }
+        };
+        canvas.text(
+            label,
+            self.bounds,
+            FONT_SANS_BOLD,
+            (self.bounds.h * 0.36).max(10.0),
+            text_colour,
+            Align::Center,
+            VAlign::Middle,
+        );
     }
 }
 
 /// The command modes for MainCommandRect
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CommandMode {
     EditMode,
     LiveMode,
-}
-
-/// `TouchScreenCtl` Control surface for the device.  The main screen
-struct TouchScreenCtl {
-    /// The control areas
-    rects: Vec<Box<dyn TouchRectFn>>,
-
-    /// Over all size
-    width: u16,
-    height: u16,
-}
-impl TouchScreenCtl {
-    /// A window event.  Typically a touch/mouse event
-    fn event(&mut self, e: &Event) {
-        if let Event::Mouse {
-            mouse_x,
-            mouse_y,
-            event_type,
-            ..
-        } = *e
-        {
-            for i in 0..self.rects.len() {
-                let touch_rect = &mut self.rects[i];
-                let (x, y) = {
-                    let x = mouse_x as f32 / self.width as f32;
-                    let y = mouse_y as f32 / self.height as f32;
-                    (x, y)
-                };
-                if touch_rect.point_inside(x, y) {
-                    touch_rect.event(event_type, x, y);
-                }
-
-                if event_type == MouseEventType::Move {
-                    touch_rect.mouse_at(x, y);
-                } else if event_type == MouseEventType::Up {
-                    touch_rect.mouse_released(x, y);
-                }
-            }
-        }
-    }
-
-    /// Called regularly to maintain state
-    fn tick(&mut self, app: &mut App) {
-        for r in self.rects.iter_mut() {
-            r.tick(app);
-        }
-    }
 }
 
 /// Structure to implement command line arguments with `clap`
@@ -1241,6 +1141,12 @@ struct CmdArgs {
         help = "Directory holding the PedalState file (default: PEDALS in the repository root, or $QZN3T_PEDALS_DIR)"
     )]
     pub pedals_dir: Option<PathBuf>,
+
+    #[arg(
+        long,
+        help = "Render one frame to this BMP file and exit (requires SDL_VIDEODRIVER=dummy for headless use)"
+    )]
+    pub screenshot: Option<PathBuf>,
 }
 
 /// Monitor the PedalState file to see if the selected effect has been
@@ -1304,16 +1210,6 @@ pub fn monitor_pedal_state(
     })
 }
 
-/// Helper function for detecting when the mouse/pointer is inside a
-/// rectangle/window.
-fn point_inside_corners(x: f32, y: f32, corners: [f32; 4]) -> bool {
-    let l = corners[0];
-    let t = corners[1];
-    let w = corners[2];
-    let h = corners[3];
-    x > l && x <= l + w && y > t && y <= t + h
-}
-
 /// Check if the Qzn3t pedal  simulator is running.
 ///
 /// Scans `/proc/<pid>/comm` for the three MIDI driver processes.  This
@@ -1346,21 +1242,6 @@ fn qzn3t_running() -> bool {
         }
     }
     found.iter().all(|f| *f)
-}
-
-/// Turn the `corners` array or 0..1 coordinates to pixel coordinates
-/// TODO: Could the output be all unsigned because the input is on the
-/// unit rectangle.
-fn pixel_boundary(corners: [f32; 4], app: &App) -> (i32, i32, u32, u32) {
-    let x = corners[0];
-    let y = corners[1];
-    let w = corners[2];
-    let h = corners[3];
-    let x = (x * app.width as f32) as i32;
-    let y = (y * app.height as f32) as i32;
-    let w = (w * app.width as f32) as u32;
-    let h = (h * app.height as f32) as u32;
-    (x, y, w, h)
 }
 
 /// The PedalState directory.
@@ -1431,11 +1312,10 @@ fn inner_main() -> Result<(), Box<dyn Error>> {
 
     // The width and height of the window, if supplied, otherwise
     // default to full screen
-    let dim: Option<(u16, u16)> = if args.width.is_some() && args.height.is_some() {
+    let dim: Option<(u16, u16)> = match (args.width, args.height) {
         // Passed width and height as arguments
-        Some((args.width.unwrap(), args.height.unwrap()))
-    } else {
-        None
+        (Some(w), Some(h)) => Some((w, h)),
+        _ => None,
     };
 
     // Read in the PedalState object to set the initial state of the
@@ -1452,17 +1332,29 @@ fn inner_main() -> Result<(), Box<dyn Error>> {
     };
 
     // Main window.
-    let mut app = if let Some((width, height)) = dim {
+    let app = if let Some((width, height)) = dim {
         App::new("Qzn3t", width, height)
     } else {
         App::new_fullscreen("Qzn3t-fs")
     };
     hide_mouse();
-    // The button that switches between `qzn3t` and `mod-ui`.  Width
-    // and height are normalised.
-    const BUTTON_WIDTH: f32 = 0.15; // 15%
-    const BUTTON_HEIGHT: f32 = 0.25;
-    let mut main_button = MainCommandRect::new(BUTTON_WIDTH, BUTTON_HEIGHT, command);
+    let mut canvas = Canvas::new(app);
+    let theme = canvas.theme();
+
+    // Top bar: mode button on the left, tuner centred, mute on the
+    // right.  The bar is 18 % of the height.
+    const BUTTON_WIDTH: f32 = 0.18;
+    const BUTTON_HEIGHT: f32 = 0.22;
+    let bar_h = (BUTTON_HEIGHT * theme.height as f32).round();
+    let gap = theme.gap();
+    let bar_inner = RectF::new(0.0, 0.0, theme.width as f32, bar_h).inset(gap);
+    let but_w = (BUTTON_WIDTH * theme.width as f32).round();
+    let (mode_bounds, rest) = bar_inner.split_left(but_w);
+    let (rest, mute_bounds) = rest.split_right(but_w);
+    let (tuner_bounds, _) = rest.inset_xy(gap, 0.0).split_top(bar_inner.h);
+
+    // The button that switches between `qzn3t` and `mod-ui`.
+    let mut main_button = MainCommandRect::new(mode_bounds, command);
 
     // Run the command once to initialise Pi in mod-ui
     if !main_button.run_command() {
@@ -1470,100 +1362,252 @@ fn inner_main() -> Result<(), Box<dyn Error>> {
         exit(1);
     }
 
-    // Communicate with mixer
+    // Communicate with mixer.  `--screenshot` binds an ephemeral local
+    // port so a snapshot can be taken while the GUI is running.
     let osc_port = 5020;
     let osc_addr = format!("127.0.0.1:{}", osc_port);
-    let osc = match OscSender::new("127.0.0.1:5200", &osc_addr) {
+    let local_addr = if args.screenshot.is_some() { "127.0.0.1:0" } else { "127.0.0.1:5200" };
+    let osc = match OscSender::new(local_addr, &osc_addr) {
         Ok(o) => o,
         Err(err) => panic!("Error gui: {err:?}: Failed to create OSC: {osc_addr:?}"),
     };
     let osc = Rc::new(osc);
 
-    let tuner_display =
-        TunerDisplay::new(0.5 - BUTTON_WIDTH / 2.0, 0.0, BUTTON_WIDTH, BUTTON_HEIGHT);
+    let tuner_display = TunerDisplay::new(tuner_bounds);
 
     // Mute button
-    let mute_button = MuteButton::new(
-        osc.clone(),
-        1.0 - BUTTON_WIDTH,
-        0.0,
-        BUTTON_WIDTH,
-        BUTTON_HEIGHT,
-    );
+    let mute_button = MuteButton::new(osc.clone(), mute_bounds);
 
-    let x = 0.0;
-    let y = BUTTON_HEIGHT;
-    let w = 1.0;
-    let h = 1.0 - BUTTON_HEIGHT;
-    // Sliders
+    // Sliders area: everything below the top bar
+    let body = RectF::new(0.0, bar_h, theme.width as f32, theme.height as f32 - bar_h);
     let channels = pedal_state.choices.clone();
 
     let mut sliders: Vec<Slider> = Vec::new();
     {
-        // For the sliders the `y`, `h`, `w`, `w_f`, `margin` and
-        // `x_step` are constant
-
-        // Scale for width of the drawn slider
-        let w_f = 0.2;
-        {
-            // Top and bottom
-            let margin = 0.1;
-            let x_step = 1.0 / (1.0 + channels.len() as f32);
-            let y = y + h * margin;
-            let h = h - 2.0 * h * margin;
-            let mut idx: u8 = 1;
-            for c in channels.iter() {
-                let x = x + idx as f32 * x_step;
-                let slider = Slider::new(x, y, x_step, h, margin, w_f, c.1, idx, osc.clone());
-                sliders.push(slider);
-                idx += 1;
-            }
+        // Cards inset within the body; each channel gets an equal column
+        let area = body.inset(theme.pad());
+        let margin = 0.16;
+        let cols = area.columns(channels.len(), theme.gap());
+        for (i, c) in channels.iter().enumerate() {
+            let idx = (i + 1) as u8;
+            let bounds = cols[i];
+            let inner = bounds.inset_xy(theme.gap() * 0.5, 0.0);
+            let slider = Slider::new(inner, margin, c.1, idx, osc.clone());
+            sliders.push(slider);
         }
     }
     // The mixer that controls the volumes of the effects
-    let effects_mixer = EffectContainer::new(pedal_state, sliders, x, y, w, h);
-    effects_mixer.init();
+    let effects_mixer = EffectContainer::new(pedal_state, sliders, body);
 
-    // Main screen
-    let rects: Vec<Box<dyn TouchRectFn>> = vec![
-        Box::new(main_button),
+    // Main screen: the top bar widgets are painted after the mixer so
+    // they stay on top.
+    let widgets: Vec<Box<dyn Widget>> = vec![
         Box::new(effects_mixer),
-        Box::new(mute_button),
+        Box::new(main_button),
         Box::new(tuner_display),
+        Box::new(mute_button),
     ];
-    let mut inside = HashMap::new();
-    for i in 0..rects.len() {
-        inside.insert(i, false);
+    let mut scene = Scene::new(widgets);
+
+    // Paint the background (bar colour) then update the widgets so
+    // their initial state is current before the first paint.
+    canvas.clear(BAR_BG);
+    scene.update(&mut canvas);
+    scene.paint(&mut canvas);
+
+    if let Some(path) = args.screenshot {
+        // Headless snapshot: paint one frame and write it as a BMP
+        scene.update(&mut canvas);
+        scene.paint(&mut canvas);
+        let pixels = canvas
+            .app
+            .window
+            .read_logical_pixels()
+            .map_err(|e| format!("screenshot: {e}"))?;
+        write_bmp(&path, canvas.app.width, canvas.app.height, &pixels)?;
+        eprintln!("DBG qzn3t_gui: Wrote screenshot {}", path.display());
+        return Ok(());
     }
 
-    let mut tsc = TouchScreenCtl {
-        rects,
-        width: app.width,
-        height: app.height,
-    };
-
-    let paint_screen = |app: &mut App, tsc: &mut TouchScreenCtl| {
-        app.window.clear();
-        for i in tsc.rects.iter_mut() {
-            i.paint(app);
+    while canvas.app.window.next_frame() {
+        while canvas.app.window.has_event() {
+            let e = canvas.app.window.next_event();
+            if let Some(pe) = PointerEvent::from_event(&e) {
+                scene.pointer(pe);
+            }
         }
-    };
-
-    paint_screen(&mut app, &mut tsc);
-
-    while app.window.next_frame() {
-        while app.window.has_event() {
-            let e = app.window.next_event();
-            tsc.event(&e);
-            paint_screen(&mut app, &mut tsc);
-        }
-        tsc.tick(&mut app);
+        scene.update(&mut canvas);
+        // The mixer paints the body background; the bar area keeps the
+        // cleared colour.
+        scene.paint(&mut canvas);
     }
     Ok(())
 }
+/// Write an RGBA buffer as a 24-bit BMP file (bottom-up, padded rows)
+fn write_bmp(path: &Path, width: u16, height: u16, rgba: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let w = width as u32;
+    let h = height as u32;
+    let row_size = (w * 3 + 3) & !3;
+    let pixel_size = row_size * h;
+    let file_size = 54 + pixel_size;
+    let mut out = Vec::with_capacity(file_size as usize);
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&file_size.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&54u32.to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes()); // BITMAPINFOHEADER
+    out.extend_from_slice(&(w as i32).to_le_bytes());
+    out.extend_from_slice(&(h as i32).to_le_bytes()); // positive = bottom-up
+    out.extend_from_slice(&1u16.to_le_bytes()); // planes
+    out.extend_from_slice(&24u16.to_le_bytes()); // bpp
+    out.extend_from_slice(&0u32.to_le_bytes()); // no compression
+    out.extend_from_slice(&pixel_size.to_le_bytes());
+    out.extend_from_slice(&2835i32.to_le_bytes());
+    out.extend_from_slice(&2835i32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    let expected = (w * h * 4) as usize;
+    if rgba.len() < expected {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("pixel buffer too small: {} < {expected}", rgba.len()),
+        ));
+    }
+    for y in (0..h).rev() {
+        let mut row = Vec::with_capacity(row_size as usize);
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            // read_pixels(ABGR8888) on little-endian gives R,G,B,A in memory
+            row.push(rgba[i + 2]);
+            row.push(rgba[i + 1]);
+            row.push(rgba[i]);
+        }
+        row.resize(row_size as usize, 0);
+        out.extend_from_slice(&row);
+    }
+    let mut f = std::fs::File::create(path)?;
+    f.write_all(&out)
+}
+
 fn main() {
     eprintln!("DBG gui: PID {}", std::process::id());
     if let Err(err) = inner_main() {
         eprintln!("Error qzn3t_gui: inner_main: {err}");
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    /// Reference 1280x640 top-bar and body layout as used by `inner_main`
+    fn layout(width: u16, height: u16, channels: usize) -> (RectF, RectF, RectF, Vec<RectF>, RectF) {
+        let theme = Theme::new(width, height);
+        let gap = theme.gap();
+        let bar_h = (0.22 * height as f32).round();
+        let bar_inner = RectF::new(0.0, 0.0, width as f32, bar_h).inset(gap);
+        let but_w = (0.18 * width as f32).round();
+        let (mode, rest) = bar_inner.split_left(but_w);
+        let (rest, mute) = rest.split_right(but_w);
+        let (tuner, _) = rest.inset_xy(gap, 0.0).split_top(bar_inner.h);
+        let body = RectF::new(0.0, bar_h, width as f32, height as f32 - bar_h);
+        let area = body.inset(theme.pad());
+        let cols = area.columns(channels, gap);
+        let cards = cols.iter().map(|c| c.inset_xy(gap * 0.5, 0.0)).collect();
+        (mode, tuner, mute, cards, bar_inner)
+    }
+
+    #[test]
+    fn top_bar_widgets_fit_and_do_not_overlap() {
+        for (w, h) in [(1280, 640), (800, 480), (1920, 1080)] {
+            let (mode, tuner, mute, cards, bar) = layout(w, h, 4);
+            assert!(bar.contains_rect(&mode));
+            assert!(bar.contains_rect(&tuner));
+            assert!(bar.contains_rect(&mute));
+            assert!(mode.right() <= tuner.x);
+            assert!(tuner.right() <= mute.x);
+            assert!(!cards.is_empty());
+            for (i, c) in cards.iter().enumerate() {
+                assert!(c.y >= bar.bottom());
+                assert!(c.h > 0.0 && c.w > 0.0);
+                if i > 0 {
+                    assert!(cards[i - 1].right() < c.x);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn slider_press_drag_release_updates_value() {
+        // Bind a real OSC receiver on an ephemeral port and point the
+        // slider's OSC sender at it.
+        let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = rx.local_addr().unwrap().port();
+        rx.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        let osc = Rc::new(OscSender::new("127.0.0.1:0", &format!("127.0.0.1:{port}")).unwrap());
+        let bounds = RectF::new(0.0, 0.0, 200.0, 400.0);
+        let mut s = Slider::new(bounds, 0.16, 0.5, 7, osc);
+        let col = s.track_column();
+        let down = |x, y| PointerEvent { kind: MouseEventType::Down, x, y };
+        let mv = |x, y| PointerEvent { kind: MouseEventType::Move, x, y };
+        let up = |x, y| PointerEvent { kind: MouseEventType::Up, x, y };
+        // Drag from near the bottom to the top: value follows the finger
+        s.on_pointer(down(col.center_x(), col.bottom() - 1.0));
+        assert!(s.value < 0.01, "pressed near bottom: {}", s.value);
+        s.on_pointer(mv(col.center_x(), col.y + 1.0));
+        assert!(s.value > 0.99, "dragged to top: {}", s.value);
+        // Dragging sideways off the track does not change the value
+        s.on_pointer(mv(bounds.x + 1.0, col.y + 1.0));
+        assert!(s.value > 0.99);
+        s.on_pointer(up(bounds.x + 1.0, col.y + 1.0));
+        // +10 button raises the value (already at max, stays clamped)
+        let ten = s.add_ten.bounds;
+        s.on_pointer(down(ten.center_x(), ten.center_y()));
+        s.on_pointer(up(ten.center_x(), ten.center_y()));
+        assert!((s.value - 1.0).abs() < 1e-6);
+        // -10 button lowers it by 10/127
+        let ten = s.sub_ten.bounds;
+        s.on_pointer(down(ten.center_x(), ten.center_y()));
+        s.on_pointer(up(ten.center_x(), ten.center_y()));
+        assert!((s.value - (1.0 - 10.0 / 127.0)).abs() < 1e-5, "value {}", s.value);
+        // Release outside the button cancels the press
+        let one = s.sub_one.bounds;
+        s.on_pointer(down(one.center_x(), one.center_y()));
+        s.on_pointer(up(bounds.x - 50.0, bounds.y - 50.0));
+        assert!((s.value - (1.0 - 10.0 / 127.0)).abs() < 1e-5, "cancelled: {}", s.value);
+        // OSC messages reached the receiver
+        let mut n = 0;
+        let mut buf = [0u8; 128];
+        while rx.recv_from(&mut buf).is_ok() {
+            n += 1;
+        }
+        assert!(n >= 4, "expected OSC traffic, got {n}");
+    }
+
+    #[test]
+    fn slider_track_and_buttons_are_inside_bounds() {
+        let osc = Rc::new(OscSender::new("127.0.0.1:0", "127.0.0.1:5020").unwrap());
+        let bounds = RectF::new(10.0, 100.0, 200.0, 400.0);
+        let bounds_copy = bounds;
+        let s = Slider::new(bounds, 0.16, 0.5, 1, osc);
+        assert!(bounds_copy.contains_rect(&s.track));
+        assert!(bounds_copy.contains_rect(&s.add_one.bounds));
+        assert!(bounds_copy.contains_rect(&s.add_ten.bounds));
+        assert!(bounds_copy.contains_rect(&s.sub_one.bounds));
+        assert!(bounds_copy.contains_rect(&s.sub_ten.bounds));
+        // Buttons and the track column do not overlap
+        let col = s.track_column();
+        for b in [&s.add_one, &s.add_ten, &s.sub_one, &s.sub_ten] {
+            let overlaps = b.bounds.x < col.right()
+                && col.x < b.bounds.right()
+                && b.bounds.y < col.bottom()
+                && col.y < b.bounds.bottom();
+            assert!(!overlaps, "button {:?} overlaps track {:?}", b.bounds, col);
+        }
+        // Value mapping: top of track = 1.0, bottom = 0.0
+        assert!((s.value_at(col.y) - 1.0).abs() < 1e-6);
+        assert!((s.value_at(col.bottom()) - 0.0).abs() < 1e-6);
+        assert!((s.value_at(col.center_y()) - 0.5).abs() < 1e-6);
     }
 }

@@ -1,5 +1,5 @@
 //! The outer structure
-use crate::Rect;
+use simple::Rect;
 use std::io::Read;
 use std::{collections::HashMap, fs::File};
 
@@ -34,17 +34,22 @@ impl App {
             eprintln!("DBG gui: WxH {w}x{h}");
             window
         };
-        let font_fn = "assets/DejaVuSerif-Bold.ttf";
-        let font = match File::open(font_fn) {
-            Ok(mut f) => {
-                let mut v: Vec<u8> = Vec::new();
-                f.read_to_end(&mut v).expect("Reading djv font from file");
-                v
-            }
-            Err(err) => panic!("Error gui: Font {font_fn} could not be loaded. {err}"),
-        };
         let mut fonts = HashMap::new();
-        fonts.insert(font_fn.to_string(), font);
+        for font_fn in [
+            crate::theme::FONT_SERIF_BOLD,
+            crate::theme::FONT_SANS,
+            crate::theme::FONT_SANS_BOLD,
+        ] {
+            let font = match File::open(font_fn) {
+                Ok(mut f) => {
+                    let mut v: Vec<u8> = Vec::new();
+                    f.read_to_end(&mut v).expect("Reading font from file");
+                    v
+                }
+                Err(err) => panic!("Error gui: Font {font_fn} could not be loaded. {err}"),
+            };
+            fonts.insert(font_fn.to_string(), font);
+        }
         Self {
             width,
             height,
