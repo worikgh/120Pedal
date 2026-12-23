@@ -1,7 +1,6 @@
 //! The outer structure
 use simple::Rect;
-use std::io::Read;
-use std::{collections::HashMap, fs::File};
+use std::collections::HashMap;
 
 pub struct App {
     pub window: simple::Window,
@@ -9,53 +8,53 @@ pub struct App {
     pub height: u16,
     pub fonts: HashMap<String, Vec<u8>>,
 }
-impl App {
-    /// Sized
-    pub fn new(name: &str, width: u16, height: u16) -> Self {
-        Self::new_inner(name, Some((width, height)))
-    }
+/// A failure while opening the window or loading the font assets
+#[derive(Debug)]
+pub struct StartupError(pub String);
 
-    /// Full screen
-    pub fn new_fullscreen(name: &str) -> Self {
-        Self::new_inner(name, None)
+impl std::fmt::Display for StartupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
     }
-    fn new_inner(name: &str, dim: Option<(u16, u16)>) -> Self {
-        let width: u16;
-        let height: u16;
-        let window = if let Some((w, h)) = dim {
-            width = w;
-            height = h;
-            simple::Window::new(name, width, height)
-        } else {
-            let window = simple::Window::new_fullscreen(name);
-            let (w, h) = window.drawable_size();
-            width = w as u16;
-            height = h as u16;
-            eprintln!("DBG gui: WxH {w}x{h}");
-            window
+}
+impl std::error::Error for StartupError {}
+
+impl App {
+    /// Open the window and load the fonts, returning a readable error
+    /// instead of panicking (missing font file, no display, ...).
+    pub fn try_new(name: &str, dim: Option<(u16, u16)>) -> Result<Self, StartupError> {
+        let window = match dim {
+            Some((w, h)) => simple::Window::new(name, w, h),
+            None => simple::Window::new_fullscreen(name),
         };
-        let mut fonts = HashMap::new();
-        for font_fn in [
-            crate::theme::FONT_SERIF_BOLD,
-            crate::theme::FONT_SANS,
-            crate::theme::FONT_SANS_BOLD,
-        ] {
-            let font = match File::open(font_fn) {
-                Ok(mut f) => {
-                    let mut v: Vec<u8> = Vec::new();
-                    f.read_to_end(&mut v).expect("Reading font from file");
-                    v
-                }
-                Err(err) => panic!("Error gui: Font {font_fn} could not be loaded. {err}"),
-            };
-            fonts.insert(font_fn.to_string(), font);
+        let (w, h) = window.drawable_size();
+        let (width, height) = (w as u16, h as u16);
+        if dim.is_none() {
+            eprintln!("DBG gui: WxH {w}x{h}");
         }
-        Self {
+        // Fonts are embedded in the binary (see `theme::FONT_*_BYTES`)
+        // so the GUI works from any working directory and the error
+        // screen can always draw text.
+        let mut fonts = HashMap::new();
+        for (name, bytes) in [
+            (
+                crate::theme::FONT_SERIF_BOLD,
+                crate::theme::FONT_SERIF_BOLD_BYTES,
+            ),
+            (crate::theme::FONT_SANS, crate::theme::FONT_SANS_BYTES),
+            (
+                crate::theme::FONT_SANS_BOLD,
+                crate::theme::FONT_SANS_BOLD_BYTES,
+            ),
+        ] {
+            fonts.insert(name.to_string(), bytes.to_vec());
+        }
+        Ok(Self {
             width,
             height,
             window,
             fonts,
-        }
+        })
     }
 
     /// The colour the next drawing operation will use

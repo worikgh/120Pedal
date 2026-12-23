@@ -8,12 +8,17 @@
 /// RGBA colour
 pub type Colour = [u8; 4];
 
-/// Font used for labels and values
+/// Font used for labels and values (key in `App::fonts`)
 pub const FONT_SANS: &str = "assets/DejaVuSansCondensed.ttf";
 /// Font used for headings and large note letters
 pub const FONT_SANS_BOLD: &str = "assets/DejaVuSansCondensed-Bold.ttf";
 /// Font used for the tuner note (kept from the original design)
 pub const FONT_SERIF_BOLD: &str = "assets/DejaVuSerif-Bold.ttf";
+
+/// Font files, embedded at compile time (DejaVu, see `assets/DejaVu-LICENSE.txt`)
+pub const FONT_SANS_BYTES: &[u8] = include_bytes!("../assets/DejaVuSansCondensed.ttf");
+pub const FONT_SANS_BOLD_BYTES: &[u8] = include_bytes!("../assets/DejaVuSansCondensed-Bold.ttf");
+pub const FONT_SERIF_BOLD_BYTES: &[u8] = include_bytes!("../assets/DejaVuSerif-Bold.ttf");
 
 // ---- Palette: dark, stage-friendly, high contrast ----
 

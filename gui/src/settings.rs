@@ -1,5 +1,5 @@
-//! The Settings overlay: master volume, tuner on/off, and a "restart
-//! MIDI driver" action.
+//! The Settings overlay: master volume, screen brightness, tuner on/off,
+//! and a "restart MIDI driver" action.
 //!
 //! It is a full-screen overlay like the tuner: opened from the gear
 //! button in the top bar, closed with its Close button or by tapping
@@ -7,12 +7,15 @@
 //!
 //! The master volume is sent to the mixer as OSC `/M/<value>` (the
 //! same message the Mute button uses) and remembered in
-//! `PEDALS/.settings` so it survives a restart.
+//! `PEDALS/.settings` so it survives a restart.  Brightness writes the
+//! Linux sysfs backlight (`backlight::BacklightDevice`); it is stored as
+//! a percentage too and re-applied at start-up.
 
+use crate::backlight::{self, BacklightDevice};
 use crate::input::PointerEvent;
 use crate::rect::{Align, Canvas, RectF, VAlign};
 use crate::send_osc::OscSender;
-use crate::theme::*;
+use crate::theme::{self, *};
 use crate::widget::Widget;
 use simple::event::MouseEventType;
 use std::path::{Path, PathBuf};
@@ -30,6 +33,9 @@ pub struct Settings {
     pub master: f32,
     /// Whether the tuner detector is enabled
     pub tuner_enabled: bool,
+    /// Screen brightness as a percentage 1..=100.  `None` = not set by
+    /// the user (leave the hardware brightness alone at start-up).
+    pub brightness: Option<f32>,
 }
 
 impl Default for Settings {
@@ -37,6 +43,7 @@ impl Default for Settings {
         Self {
             master: 1.0,
             tuner_enabled: true,
+            brightness: None,
         }
     }
 }
@@ -55,10 +62,14 @@ impl Settings {
     }
 
     pub fn save(&self, pedal_dir: &Path) {
-        let json = format!(
-            "{{\"master\":{},\"tuner_enabled\":{}}}",
+        let mut json = format!(
+            "{{\"master\":{},\"tuner_enabled\":{}",
             self.master, self.tuner_enabled
         );
+        if let Some(b) = self.brightness {
+            json.push_str(&format!(",\"brightness\":{b}"));
+        }
+        json.push('}');
         if let Err(e) = std::fs::write(pedal_dir.join(SETTINGS_FILE), json) {
             eprintln!("Error qzn3t_gui: cannot write {SETTINGS_FILE}: {e}");
         }
@@ -103,6 +114,15 @@ pub fn parse_settings(text: &str) -> Result<Settings, String> {
                     }
                 };
             }
+            "brightness" => {
+                let v: f32 = value
+                    .parse()
+                    .map_err(|_| format!("bad brightness {value:?}"))?;
+                if !v.is_finite() || !(1.0..=100.0).contains(&v) {
+                    return Err(format!("brightness must be a percentage 1..=100, got {v}"));
+                }
+                settings.brightness = Some(v);
+            }
             other => return Err(format!("unknown setting {other:?}")),
         }
     }
@@ -124,6 +144,10 @@ pub struct SettingsState {
     /// Result of the last restart: None = never, Some(true/false)
     pub restart_ok: Option<bool>,
     restart_started: Option<Instant>,
+    /// Sysfs backlight device (None when the machine has none)
+    backlight: Option<BacklightDevice>,
+    /// Last brightness write failed (shown in the overlay)
+    pub brightness_error: Option<String>,
 }
 
 /// On/off control for the tuner detector, shared with the tuner
@@ -138,9 +162,29 @@ impl SettingsState {
         driver_restart: String,
         tuner: Arc<Mutex<TunerControl>>,
     ) -> Self {
+        Self::with_backlight(pedal_dir, osc, driver_restart, tuner, backlight::discover())
+    }
+
+    /// Like `new` but with an explicit backlight device (tests)
+    pub fn with_backlight(
+        pedal_dir: PathBuf,
+        osc: Arc<OscSender>,
+        driver_restart: String,
+        tuner: Arc<Mutex<TunerControl>>,
+        backlight: Option<BacklightDevice>,
+    ) -> Self {
         let settings = Settings::load(&pedal_dir);
         let enabled = settings.tuner_enabled;
         tuner.lock().unwrap().enabled = enabled;
+        // Re-apply the saved brightness at start-up
+        let brightness_error = match (settings.brightness, backlight.as_ref()) {
+            (Some(pct), Some(dev)) => dev.set_percent(pct).err().map(|e| {
+                eprintln!("Error qzn3t_gui: cannot set screen brightness: {e}");
+                e.to_string()
+            }),
+            (Some(_), None) => Some("no backlight device".to_string()),
+            _ => None,
+        };
         Self {
             settings,
             open: false,
@@ -152,7 +196,51 @@ impl SettingsState {
             restart_busy: false,
             restart_ok: None,
             restart_started: None,
+            backlight,
+            brightness_error,
         }
+    }
+
+    /// Whether a brightness control is available
+    pub fn has_backlight(&self) -> bool {
+        self.backlight.is_some()
+    }
+
+    /// Current brightness as a percentage: the saved value if set,
+    /// otherwise the hardware's current value (0..=100)
+    pub fn brightness_percent(&self) -> Option<f32> {
+        if let Some(b) = self.settings.brightness {
+            return Some(b);
+        }
+        self.backlight.as_ref().and_then(|d| d.percent())
+    }
+
+    /// Set the screen brightness (percent 1..=100), write it to the
+    /// backlight device and save it.
+    pub fn set_brightness(&mut self, percent: f32) {
+        let pct = if percent.is_finite() {
+            percent.clamp(1.0, 100.0)
+        } else {
+            return;
+        };
+        let rounded = pct.round();
+        if self
+            .settings
+            .brightness
+            .map(|b| (b - rounded).abs() < 0.01)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        self.settings.brightness = Some(rounded);
+        self.brightness_error = match self.backlight.as_ref() {
+            Some(dev) => dev.set_percent(rounded).err().map(|e| {
+                eprintln!("Error qzn3t_gui: cannot set screen brightness: {e}");
+                e.to_string()
+            }),
+            None => Some("no backlight device".to_string()),
+        };
+        self.settings.save(&self.pedal_dir);
     }
 
     pub fn set_open(&mut self, open: bool) {
@@ -298,6 +386,7 @@ impl Widget for SettingsButton {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Part {
     MasterSlider,
+    BrightnessSlider,
     TunerToggle,
     Restart,
     Close,
@@ -310,6 +399,9 @@ struct Controls {
     master_label: RectF,
     master_slider: RectF,
     master_value: RectF,
+    brightness_label: RectF,
+    brightness_slider: RectF,
+    brightness_value: RectF,
     tuner_label: RectF,
     tuner_toggle: RectF,
     restart_label: RectF,
@@ -336,7 +428,7 @@ impl SettingsOverlay {
 
     fn controls(&self, theme: &Theme) -> Controls {
         let w = (theme.width as f32 * 0.62).min(theme.px(820.0)).max(300.0);
-        let h = (theme.height as f32 * 0.82).min(theme.px(600.0)).max(260.0);
+        let h = (theme.height as f32 * 0.86).min(theme.px(660.0)).max(260.0);
         let b = self.bounds;
         let panel = RectF::new(b.center_x() - w / 2.0, b.center_y() - h / 2.0, w, h);
         let inner = panel.inset(theme.px(28.0));
@@ -349,6 +441,13 @@ impl SettingsOverlay {
         let (master_label, master_right) = master_row.split_left(theme.px(170.0));
         let (master_slider, master_value) = master_right.split_right(theme.px(84.0));
         let master_slider = master_slider.inset_xy(theme.px(10.0), theme.px(22.0));
+
+        // Screen brightness (same layout as master volume)
+        let rest = RectF::new(rest.x, rest.y + gap, rest.w, rest.h - gap);
+        let (brightness_row, rest) = rest.split_top(row_h);
+        let (brightness_label, brightness_right) = brightness_row.split_left(theme.px(170.0));
+        let (brightness_slider, brightness_value) = brightness_right.split_right(theme.px(84.0));
+        let brightness_slider = brightness_slider.inset_xy(theme.px(10.0), theme.px(22.0));
 
         // Tuner toggle
         let rest = RectF::new(rest.x, rest.y + gap, rest.w, rest.h - gap);
@@ -391,6 +490,9 @@ impl SettingsOverlay {
             master_label,
             master_slider,
             master_value,
+            brightness_label,
+            brightness_slider,
+            brightness_value,
             tuner_label,
             tuner_toggle,
             restart_label,
@@ -403,6 +505,8 @@ impl SettingsOverlay {
         let c = self.controls(theme);
         if c.master_slider.expand(theme.px(10.0)).contains(x, y) {
             Some(Part::MasterSlider)
+        } else if c.brightness_slider.expand(theme.px(10.0)).contains(x, y) {
+            Some(Part::BrightnessSlider)
         } else if c.tuner_toggle.expand(theme.px(8.0)).contains(x, y) {
             Some(Part::TunerToggle)
         } else if c.restart_btn.contains(x, y) {
@@ -413,6 +517,12 @@ impl SettingsOverlay {
             None
         }
     }
+}
+
+/// Percent (1..=100) for a pointer x on the brightness slider
+fn brightness_at(slider: &RectF, x: f32) -> f32 {
+    let t = ((x - slider.x) / slider.w).clamp(0.0, 1.0);
+    (1.0 + t * 99.0).clamp(1.0, 100.0)
 }
 
 impl Widget for SettingsOverlay {
@@ -444,6 +554,10 @@ impl Widget for SettingsOverlay {
                         let v = ((event.x - c.master_slider.x) / c.master_slider.w).clamp(0.0, 1.0);
                         self.state.lock().unwrap().set_master(v);
                     }
+                    Some(Part::BrightnessSlider) => {
+                        let v = brightness_at(&c.brightness_slider, event.x);
+                        self.state.lock().unwrap().set_brightness(v);
+                    }
                     Some(Part::TunerToggle) => {
                         let mut st = self.state.lock().unwrap();
                         let on = st.settings.tuner_enabled;
@@ -460,6 +574,10 @@ impl Widget for SettingsOverlay {
                     let v = ((event.x - c.master_slider.x) / c.master_slider.w).clamp(0.0, 1.0);
                     self.state.lock().unwrap().set_master(v);
                 }
+                if self.active == Some(Part::BrightnessSlider) {
+                    let v = brightness_at(&c.brightness_slider, event.x);
+                    self.state.lock().unwrap().set_brightness(v);
+                }
             }
             MouseEventType::Up => {
                 if self.active == Some(Part::Close) && c.close_btn.contains(event.x, event.y) {
@@ -468,6 +586,10 @@ impl Widget for SettingsOverlay {
                 if self.active == Some(Part::MasterSlider) {
                     let v = ((event.x - c.master_slider.x) / c.master_slider.w).clamp(0.0, 1.0);
                     self.state.lock().unwrap().set_master(v);
+                }
+                if self.active == Some(Part::BrightnessSlider) {
+                    let v = brightness_at(&c.brightness_slider, event.x);
+                    self.state.lock().unwrap().set_brightness(v);
                 }
                 self.active = None;
             }
@@ -537,6 +659,92 @@ impl Widget for SettingsOverlay {
             Align::Right,
             VAlign::Middle,
         );
+
+        // Screen brightness
+        {
+            let has = st.has_backlight();
+            let label_colour = if has { TEXT } else { TEXT_DIM };
+            canvas.text(
+                "Brightness",
+                c.brightness_label,
+                FONT_SANS_BOLD,
+                theme.font_body(),
+                label_colour,
+                Align::Left,
+                VAlign::Middle,
+            );
+            let bar = c.brightness_slider;
+            let bar_h = theme.px(14.0).min(bar.h);
+            let track = RectF::new(bar.x, bar.center_y() - bar_h / 2.0, bar.w, bar_h);
+            canvas.fill_rounded(track, bar_h / 2.0, RECESSED);
+            let pct = st.brightness_percent();
+            if let Some(pct) = pct {
+                let v = (pct / 100.0).clamp(0.0, 1.0);
+                let filled = RectF::new(track.x, track.y, track.w * v, track.h);
+                if filled.w > 0.0 {
+                    canvas.fill_rounded(
+                        filled,
+                        bar_h / 2.0,
+                        if has {
+                            [0xff, 0xd2, 0x4a, 0xff]
+                        } else {
+                            TEXT_DIM
+                        },
+                    );
+                }
+                let thumb_w = theme.px(14.0);
+                let thumb = RectF::new(
+                    (track.x + track.w * v - thumb_w / 2.0).clamp(track.x, track.right() - thumb_w),
+                    track.y - theme.px(8.0),
+                    thumb_w,
+                    track.h + theme.px(16.0),
+                );
+                canvas.fill_rounded(thumb, thumb_w / 2.0, if has { WHITE } else { TEXT_DIM });
+                canvas.text(
+                    &format!("{:.0}%", pct.round()),
+                    c.brightness_value,
+                    FONT_SANS_BOLD,
+                    theme.font_body(),
+                    label_colour,
+                    Align::Right,
+                    VAlign::Middle,
+                );
+            } else {
+                // No backlight device on this machine
+                canvas.text(
+                    "not available",
+                    c.brightness_value,
+                    FONT_SANS,
+                    theme.font_small(),
+                    TEXT_DIM,
+                    Align::Right,
+                    VAlign::Middle,
+                );
+            }
+            if !has {
+                // Grey the slider out when there is no device
+                canvas.fill_rounded(track, bar_h / 2.0, theme::blend(RECESSED, PANEL, 0.5));
+            }
+            if let Some(err) = &st.brightness_error
+                && has
+            {
+                let _ = err;
+                canvas.text(
+                    "failed",
+                    RectF::new(
+                        c.brightness_value.x,
+                        c.brightness_value.bottom(),
+                        c.brightness_value.w,
+                        theme.px(16.0),
+                    ),
+                    FONT_SANS,
+                    theme.px(11.0),
+                    WARN,
+                    Align::Right,
+                    VAlign::Top,
+                );
+            }
+        }
 
         // Tuner toggle
         canvas.text(
@@ -674,6 +882,77 @@ mod tests {
         assert!(parse_settings(r#"{"master":2}"#).is_err());
         assert!(parse_settings(r#"{"tuner_enabled":1}"#).is_err());
         assert!(parse_settings(r#"{"bogus":1}"#).is_err());
+        // Brightness: optional percentage 1..=100
+        let s = parse_settings(r#"{"master":0.8,"tuner_enabled":true,"brightness":50}"#).unwrap();
+        assert_eq!(s.brightness, Some(50.0));
+        assert_eq!(parse_settings(r#"{"master":1}"#).unwrap().brightness, None);
+        assert!(parse_settings(r#"{"brightness":0}"#).is_err());
+        assert!(parse_settings(r#"{"brightness":101}"#).is_err());
+        assert!(parse_settings(r#"{"brightness":"high"}"#).is_err());
+    }
+
+    #[test]
+    fn brightness_applies_writes_and_persists() {
+        let dir = temp_dir("brightness");
+        let (osc, _rx) = osc_receiver();
+        let tuner = Arc::new(Mutex::new(TunerControl { enabled: true }));
+        // Fake sysfs backlight with max 31, current 15
+        let sys = temp_dir("brightness-sys");
+        let dev_dir = sys.join("panel_backlight@0");
+        std::fs::create_dir_all(&dev_dir).unwrap();
+        std::fs::write(dev_dir.join("max_brightness"), "31\n").unwrap();
+        std::fs::write(dev_dir.join("brightness"), "15\n").unwrap();
+        let dev = backlight::find_backlight(&sys).unwrap();
+
+        let mut st = SettingsState::with_backlight(
+            dir.clone(),
+            osc.clone(),
+            "/bin/true".into(),
+            tuner.clone(),
+            Some(dev.clone()),
+        );
+        assert!(st.has_backlight());
+        // Not saved yet: reports the hardware's current value (~48%)
+        let pct = st.brightness_percent().unwrap();
+        assert!((pct - 15.0 / 31.0 * 100.0).abs() < 0.01, "pct {pct}");
+        assert_eq!(st.settings.brightness, None);
+        // Setting it writes the device and saves the setting
+        st.set_brightness(50.0);
+        assert_eq!(st.settings.brightness, Some(50.0));
+        assert_eq!(dev.raw(), Some(16)); // 50% of 31 → 16
+        assert_eq!(Settings::load(&dir).brightness, Some(50.0));
+        assert!(st.brightness_error.is_none());
+        // 0% is clamped to 1% (never fully dark)
+        st.set_brightness(0.0);
+        assert_eq!(st.settings.brightness, Some(1.0));
+        assert_eq!(dev.raw(), Some(1));
+        // A new state re-applies the saved brightness at start-up
+        st.set_brightness(80.0);
+        let st2 = SettingsState::with_backlight(
+            dir.clone(),
+            osc,
+            "/bin/true".into(),
+            tuner,
+            Some(dev.clone()),
+        );
+        assert_eq!(st2.settings.brightness, Some(80.0));
+        assert_eq!(dev.raw(), Some(dev.raw_for_percent(80.0)));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&sys);
+    }
+
+    #[test]
+    fn brightness_without_device_reports_unavailable() {
+        let dir = temp_dir("nobrightness");
+        let (osc, _rx) = osc_receiver();
+        let tuner = Arc::new(Mutex::new(TunerControl { enabled: true }));
+        let mut st =
+            SettingsState::with_backlight(dir.clone(), osc, "/bin/true".into(), tuner, None);
+        assert!(!st.has_backlight());
+        assert_eq!(st.brightness_percent(), None);
+        st.set_brightness(50.0);
+        assert!(st.brightness_error.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -682,6 +961,7 @@ mod tests {
         let s = Settings {
             master: 0.65,
             tuner_enabled: false,
+            brightness: Some(40.0),
         };
         s.save(&dir);
         let loaded = Settings::load(&dir);
@@ -726,6 +1006,7 @@ mod tests {
         Settings {
             master: 1.0,
             tuner_enabled: false,
+            brightness: None,
         }
         .save(&dir);
         let mut st = SettingsState::new(dir.clone(), osc, "/bin/true".into(), tuner.clone());

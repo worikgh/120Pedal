@@ -244,6 +244,10 @@ impl ModeToggle {
         changed
     }
 
+    pub fn command(&self) -> &str {
+        &self.command
+    }
+
     #[allow(dead_code)] // used by tests
     pub fn mode(&self) -> CommandMode {
         self.mode
@@ -374,6 +378,12 @@ impl Widget for ModeToggle {
             let size = (theme.font_body())
                 .min((label.w * 0.90) / 2.3)
                 .max(theme.px(11.0));
+            // Shape cue as well as colour: the selected half is
+            // outlined and its label carries a tick
+            if live_selected {
+                let r = (radius - theme.px(4.0)).max(0.0);
+                canvas.stroke_rounded(live_rect.inset(2.0), (r - 2.0).max(0.0), TEXT_ON_ACCENT);
+            }
             canvas.text(
                 "LIVE",
                 label,
@@ -396,6 +406,10 @@ impl Widget for ModeToggle {
             let size = (theme.font_body())
                 .min((edit_rect.w * 0.72) / 2.4)
                 .max(theme.px(11.0));
+            if edit_selected {
+                let r = (radius - theme.px(4.0)).max(0.0);
+                canvas.stroke_rounded(edit_rect.inset(2.0), (r - 2.0).max(0.0), TEXT_ON_ACCENT);
+            }
             canvas.text(
                 "EDIT",
                 edit_rect,
@@ -472,6 +486,11 @@ impl Widget for MuteButton {
         };
         let fg = if active { TEXT } else { TEXT_ON_ACCENT };
         canvas.fill_rounded(b, radius, bg);
+        if self.muted && !active {
+            // Shape cue: a double outline when muted
+            canvas.stroke_rounded(b, radius, TEXT_ON_ACCENT);
+            canvas.stroke_rounded(b.inset(1.0), (radius - 1.0).max(0.0), TEXT_ON_ACCENT);
+        }
 
         // Speaker icon on the left: a small box + cone, crossed out when
         // muted.  Shape + text carry the state, not just colour.
@@ -562,12 +581,33 @@ impl Widget for StatusLed {
     }
     fn on_pointer(&mut self, _event: PointerEvent) {}
     fn paint(&mut self, canvas: &mut Canvas) {
-        // A filled dot: green when the MIDI driver is running, red when
-        // stopped.  Drawn as a small rounded square so it stays crisp
-        // at this size.
-        let c = if self.running { GOOD } else { WARN };
+        // Running: a filled green dot.  Stopped: a hollow red ring with
+        // a cross, so the state is not colour-only.  Drawn with rounded
+        // rectangles so it stays crisp at this size.
         let b = self.bounds.inset(1.0);
-        canvas.fill_rounded(b, b.w / 2.0, c);
+        if self.running {
+            canvas.fill_rounded(b, b.w / 2.0, GOOD);
+        } else {
+            canvas.fill_rounded(b, b.w / 2.0, WARN);
+            let inner = b.inset(2.5);
+            canvas.fill_rounded(inner, inner.w / 2.0, BAR_BG);
+            canvas.line(
+                inner.x,
+                inner.y + 1.0,
+                inner.right(),
+                inner.bottom() - 1.0,
+                1.5,
+                WARN,
+            );
+            canvas.line(
+                inner.x,
+                inner.bottom() - 1.0,
+                inner.right(),
+                inner.y + 1.0,
+                1.5,
+                WARN,
+            );
+        }
     }
 }
 

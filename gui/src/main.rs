@@ -20,6 +20,7 @@ use std::time::Duration;
 use tuner::{TunerOverlay, TunerReadout, TunerState};
 
 mod app;
+mod backlight;
 mod controls;
 mod effects;
 mod input;
@@ -127,9 +128,9 @@ fn pedals_dir() -> PathBuf {
             }
         }
     }
-    let mut pedals_dir = env::current_dir().expect("Failed to get current dir");
+    let mut pedals_dir = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     pedals_dir.push("../PEDALS");
-    pedals_dir.canonicalize().expect("Failed to resolve path")
+    pedals_dir.canonicalize().unwrap_or(pedals_dir)
 }
 
 /// Parse the pedals directory from the command line or environment
@@ -305,121 +306,164 @@ fn write_bmp(path: &Path, width: u16, height: u16, rgba: &[u8]) -> std::io::Resu
     f.write_all(&out)
 }
 
-/// Paint an error message full-screen and exit with status 1.
-///
-/// Used at start-up (e.g. an invalid state file) so the screen says
-/// what is wrong instead of silently dying.  Holds the message for a
-/// few seconds if SDL is unavailable (headless runs) it still writes
-/// to stderr and exits immediately.
-fn show_error_and_exit(dim: Option<(u16, u16)>, screenshot: Option<&Path>, message: &str) -> ! {
-    // Try to draw the message.  If SDL cannot open a window (e.g. no
-    // display in a headless run) fall back to stderr only.
-    let painted = std::panic::catch_unwind(|| {
-        let app = match dim {
-            Some((w, h)) => App::new("Qzn3t", w, h),
-            None => App::new_fullscreen("Qzn3t-fs"),
-        };
-        let mut canvas = Canvas::new(app);
-        let theme = canvas.theme();
-        let full = RectF::new(0.0, 0.0, theme.width as f32, theme.height as f32);
-        canvas.clear([0x2a, 0x12, 0x12, 0xff]);
-        canvas.fill(full, [0x2a, 0x12, 0x12, 0xff]);
+/// Paint the "Cannot start 120Pedal" screen with `message` wrapped to
+/// the window width.  Returns the number of lines that did not fit.
+fn paint_error_screen(canvas: &mut Canvas, message: &str) -> usize {
+    let theme = canvas.theme();
+    let full = RectF::new(0.0, 0.0, theme.width as f32, theme.height as f32);
+    const FAIL_BG: Colour = [0x2a, 0x12, 0x12, 0xff];
+    const FAIL_FG: Colour = [0xff, 0x8a, 0x8a, 0xff];
+    canvas.clear(FAIL_BG);
+    canvas.fill(full, FAIL_BG);
 
-        let pad = theme.px(48.0);
-        let area = full.inset(pad);
-        let (title_rect, rest) = area.split_top(theme.px(64.0));
-        canvas.text(
-            "Cannot start 120Pedal",
-            title_rect,
-            FONT_SANS_BOLD,
-            theme.font_large(),
-            [0xff, 0x8a, 0x8a, 0xff],
-            Align::Left,
-            VAlign::Middle,
-        );
-        // Wrap the message into lines that fit the screen.  The
-        // state-file errors are a heading plus indented bullet points.
-        let size = theme.font_body().max(theme.px(16.0));
-        let max_w = rest.w;
-        let mut lines: Vec<(String, Colour)> = Vec::new();
-        for raw in message.lines() {
-            let mut line = String::new();
-            for word in raw.split_whitespace() {
-                let candidate = if line.is_empty() {
-                    word.to_string()
-                } else {
-                    format!("{line} {word}")
-                };
-                if canvas.text_width(&candidate, FONT_SANS, size) > max_w && !line.is_empty() {
-                    lines.push((line, TEXT));
-                    line = word.to_string();
-                } else {
-                    line = candidate;
-                }
-            }
-            lines.push((line, TEXT));
-        }
-        let line_h = size * 1.4;
-        // `split_bottom` returns (rest, bottom): the body is the rest
-        let (body, hint_rect) = rest.split_bottom(theme.px(56.0));
-        let max_lines = ((body.h - theme.px(4.0)) / line_h).floor().max(1.0) as usize;
-        for (i, (text, colour)) in lines.iter().take(max_lines).enumerate() {
-            let r = RectF::new(body.x, body.y + i as f32 * line_h, body.w, line_h);
-            // Indented detail lines (bullets / wrapped continuation)
-            let indent = if text.starts_with('-') {
-                theme.px(24.0)
+    let pad = theme.px(48.0);
+    let area = full.inset(pad);
+    let (title_rect, rest) = area.split_top(theme.px(64.0));
+    canvas.text(
+        "Cannot start 120Pedal",
+        title_rect,
+        FONT_SANS_BOLD,
+        theme.font_large(),
+        FAIL_FG,
+        Align::Left,
+        VAlign::Middle,
+    );
+    // Wrap the message into lines that fit the screen.  State-file
+    // errors are a heading plus indented bullet points.
+    let size = theme.font_body().max(theme.px(16.0));
+    let max_w = rest.w;
+    let mut lines: Vec<String> = Vec::new();
+    for raw in message.lines() {
+        let mut line = String::new();
+        for word in raw.split_whitespace() {
+            let candidate = if line.is_empty() {
+                word.to_string()
             } else {
-                0.0
+                format!("{line} {word}")
             };
-            canvas.text(
-                text,
-                RectF::new(r.x + indent, r.y, r.w - indent, r.h),
-                FONT_SANS,
-                size,
-                *colour,
-                Align::Left,
-                VAlign::Top,
-            );
+            if canvas.text_width(&candidate, FONT_SANS, size) > max_w && !line.is_empty() {
+                lines.push(line);
+                line = word.to_string();
+            } else {
+                line = candidate;
+            }
         }
-        if lines.len() > max_lines {
-            let r = RectF::new(body.x, body.y + max_lines as f32 * line_h, body.w, line_h);
-            canvas.text(
-                "...",
-                r,
-                FONT_SANS,
-                size,
-                TEXT_DIM,
-                Align::Left,
-                VAlign::Top,
-            );
-        }
+        lines.push(line);
+    }
+    let line_h = size * 1.4;
+    // `split_bottom` returns (rest, bottom): the body is the rest
+    let (body, hint_rect) = rest.split_bottom(theme.px(56.0));
+    let max_lines = ((body.h - theme.px(4.0)) / line_h).floor().max(1.0) as usize;
+    for (i, text) in lines.iter().take(max_lines).enumerate() {
+        let r = RectF::new(body.x, body.y + i as f32 * line_h, body.w, line_h);
+        let indent = if text.starts_with('-') {
+            theme.px(24.0)
+        } else {
+            0.0
+        };
         canvas.text(
-            &format!(
-                "Fix the file and restart the GUI.  File: {}",
-                pedal_state::state_path(&pedals_dir()).display()
-            ),
-            hint_rect,
+            text,
+            RectF::new(r.x + indent, r.y, r.w - indent, r.h),
             FONT_SANS,
-            theme.font_body().max(theme.px(15.0)),
+            size,
+            TEXT,
+            Align::Left,
+            VAlign::Top,
+        );
+    }
+    let mut overflow = 0;
+    if lines.len() > max_lines {
+        overflow = lines.len() - max_lines;
+        let r = RectF::new(body.x, body.y + max_lines as f32 * line_h, body.w, line_h);
+        canvas.text(
+            &format!("... and {overflow} more line(s) (see the system log)"),
+            r,
+            FONT_SANS,
+            size,
             TEXT_DIM,
             Align::Left,
-            VAlign::Bottom,
+            VAlign::Top,
         );
+    }
+    canvas.text(
+        &format!(
+            "Fix the problem and restart the GUI.  Pedals directory: {}",
+            pedals_dir().display()
+        ),
+        hint_rect,
+        FONT_SANS,
+        theme.font_body().max(theme.px(15.0)),
+        TEXT_DIM,
+        Align::Left,
+        VAlign::Bottom,
+    );
+    overflow
+}
+
+/// Show an error full-screen for a few seconds, then exit with status 1.
+///
+/// If the dashboard window already exists (a later start-up failure such
+/// as the OSC port being in use, or the mode command failing), the
+/// message is drawn over that window.  Otherwise a window is opened just
+/// for the message; if SDL cannot open one (headless, no display) the
+/// message goes to stderr only.
+fn show_error_and_exit(
+    canvas: Option<&mut Canvas>,
+    dim: Option<(u16, u16)>,
+    screenshot: Option<&Path>,
+    message: &str,
+) -> ! {
+    eprintln!("Error qzn3t_gui: {message}");
+    let paint = |canvas: &mut Canvas| {
+        paint_error_screen(canvas, message);
         canvas.app.window.next_frame();
-        if let Some(path) = screenshot {
-            // Headless run: dump the error screen and leave
-            if let Ok(pixels) = canvas.app.window.read_logical_pixels() {
-                let _ = write_bmp(path, canvas.app.width, canvas.app.height, &pixels);
-            }
-        } else {
-            // Hold the message on screen so it can be read
+        if let Some(path) = screenshot
+            && let Ok(pixels) = canvas.app.window.read_logical_pixels()
+        {
+            let _ = write_bmp(path, canvas.app.width, canvas.app.height, &pixels);
+        }
+    };
+    if let Some(canvas) = canvas {
+        paint(canvas);
+        if screenshot.is_none() {
             std::thread::sleep(Duration::from_secs(8));
         }
-    });
+        exit(1)
+    }
+    let painted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let app = App::try_new("Qzn3t", dim).expect("Error gui: cannot open the window");
+        let mut canvas = Canvas::new(app);
+        paint(&mut canvas);
+        if screenshot.is_none() {
+            std::thread::sleep(Duration::from_secs(8));
+        }
+    }));
     if painted.is_err() {
         eprintln!("Error qzn3t_gui: {message} (could not draw the message on screen)");
     }
     exit(1)
+}
+
+/// Check the mode command is executable; returns a readable reason if not
+fn check_command(command: &str) -> Option<String> {
+    #[cfg(unix)]
+    match metadata(command) {
+        Ok(meta) => {
+            if meta.permissions().mode() & 0o111 == 0 {
+                Some(format!(
+                    "Mode command {command} is not executable (check its permissions or --cmd)"
+                ))
+            } else {
+                None
+            }
+        }
+        Err(e) => Some(format!("Mode command {command} not found: {e}")),
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = command;
+        None
+    }
 }
 
 /// The starting point
@@ -430,25 +474,17 @@ fn inner_main() -> Result<(), Box<dyn Error>> {
     // The command that starts the qzn3t pedals (or mod-ui)
     let command = args.cmd;
 
-    // Check `command` is executable
-    #[cfg(unix)]
-    if metadata(&command)
-        .unwrap_or_else(|e| panic!("Error gui: {e}: Cannot get metadata for {command}"))
-        .permissions()
-        .mode()
-        & 0o111
-        == 0
-    {
-        eprintln!("Error qzn3t_gui: {command} is not executable");
-        exit(1);
-    }
-
     // The width and height of the window, if supplied, otherwise
     // default to full screen
     let dim: Option<(u16, u16)> = match (args.width, args.height) {
         (Some(w), Some(h)) => Some((w, h)),
         _ => None,
     };
+
+    // Check `command` is executable before anything else
+    if let Some(reason) = check_command(&command) {
+        show_error_and_exit(None, dim, args.screenshot.as_deref(), &reason);
+    }
 
     // Read and validate the PedalState file *before* anything is
     // started.  A bad (or missing) state file is fatal: the error is
@@ -458,7 +494,7 @@ fn inner_main() -> Result<(), Box<dyn Error>> {
         Ok(state) => state,
         Err(err) => {
             eprintln!("Error qzn3t_gui: {err}");
-            show_error_and_exit(dim, args.screenshot.as_deref(), &err.to_string());
+            show_error_and_exit(None, dim, args.screenshot.as_deref(), &err.to_string());
         }
     };
 
@@ -467,16 +503,17 @@ fn inner_main() -> Result<(), Box<dyn Error>> {
     let slot_names = match pedal_state::load_names(&pedals_path) {
         Ok(names) => names,
         Err(err) => {
-            eprintln!("Error qzn3t_gui: {err}");
-            show_error_and_exit(dim, args.screenshot.as_deref(), &err.to_string());
+            show_error_and_exit(None, dim, args.screenshot.as_deref(), &err.to_string());
         }
     };
 
-    // Main window.
-    let app = if let Some((width, height)) = dim {
-        App::new("Qzn3t", width, height)
-    } else {
-        App::new_fullscreen("Qzn3t-fs")
+    // Main window.  SDL failure (no display) can only go to stderr.
+    let app = match App::try_new("Qzn3t", dim) {
+        Ok(app) => app,
+        Err(err) => {
+            eprintln!("Error qzn3t_gui: {err}");
+            exit(1);
+        }
     };
     hide_mouse();
     let mut canvas = Canvas::new(app);
@@ -491,8 +528,15 @@ fn inner_main() -> Result<(), Box<dyn Error>> {
     // the pedals up in Live mode.
     let mut main_button = ModeToggle::new(lay.mode, command, CommandMode::LiveMode, health.clone());
     if !main_button.run_command() {
-        eprintln!("Error qzn3t_gui: Failed main_button.run_command");
-        exit(1);
+        show_error_and_exit(
+            Some(&mut canvas),
+            dim,
+            args.screenshot.as_deref(),
+            &format!(
+                "Mode command {} failed to start the pedals (argument \"true\")",
+                main_button.command()
+            ),
+        );
     }
 
     // Communicate with mixer.  `--screenshot` binds an ephemeral local
@@ -506,7 +550,14 @@ fn inner_main() -> Result<(), Box<dyn Error>> {
     };
     let osc = match OscSender::new(local_addr, &osc_addr) {
         Ok(o) => o,
-        Err(err) => panic!("Error gui: {err:?}: Failed to create OSC: {osc_addr:?}"),
+        Err(err) => show_error_and_exit(
+            Some(&mut canvas),
+            dim,
+            args.screenshot.as_deref(),
+            &format!(
+                "Cannot open the OSC connection to the mixer at {osc_addr} (is the GUI already running?): {err}"
+            ),
+        ),
     };
     let osc = Arc::new(osc);
 
@@ -601,6 +652,9 @@ fn inner_main() -> Result<(), Box<dyn Error>> {
     }
     scene.update(&mut canvas);
     scene.paint(&mut canvas);
+    if args.screenshot.is_none() {
+        canvas.app.window.present_frame();
+    }
 
     if let Some(path) = args.screenshot {
         // Headless snapshot: apply scripted interactions, paint one
@@ -635,21 +689,44 @@ fn inner_main() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
-    while canvas.app.window.next_frame() {
+    // Dirty-flag repaint: the screen is only redrawn (and presented)
+    // when something changed — a pointer event, a state/tuner/health
+    // change, or an overlay opening/closing.  Between changes the loop
+    // sleeps in SDL_WaitEventTimeout (up to IDLE_WAIT_MS) instead of
+    // redrawing at 60 fps, which keeps a Raspberry Pi free for audio.
+    const IDLE_WAIT_MS: u32 = 100;
+    let mut needs_paint = false;
+    loop {
+        // Wait for input while idle unless a repaint is already due
+        if !needs_paint {
+            let alive = canvas.app.window.wait_event(IDLE_WAIT_MS);
+            if !alive {
+                break;
+            }
+        }
         while canvas.app.window.has_event() {
             let e = canvas.app.window.next_event();
             if let Some(pe) = PointerEvent::from_event(&e) {
                 scene.pointer(pe);
+                needs_paint = true;
             }
         }
         // Refresh the MIDI-driver health before the widgets poll it
-        if let Ok(mut h) = health.lock() {
-            h.poll();
+        let health_changed = match health.lock() {
+            Ok(mut h) => h.poll(),
+            Err(_) => false,
+        };
+        let changed = scene.update(&mut canvas);
+        if needs_paint || changed || health_changed {
+            // The strip paints the body background; the bar area keeps the
+            // cleared colour.
+            scene.paint(&mut canvas);
+            canvas.app.window.present_frame();
+            needs_paint = false;
         }
-        scene.update(&mut canvas);
-        // The strip paints the body background; the bar area keeps the
-        // cleared colour.
-        scene.paint(&mut canvas);
+        if !canvas.app.window.is_running() {
+            break;
+        }
     }
     Ok(())
 }

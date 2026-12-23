@@ -327,6 +327,8 @@ pub struct TunerReadout {
     bounds: RectF,
     state: Arc<Mutex<TunerState>>,
     pressed: bool,
+    /// (cents, note name, octave, enabled) as last reported by `update`
+    last: Option<(i32, String, i32, bool)>,
 }
 
 impl TunerReadout {
@@ -335,7 +337,24 @@ impl TunerReadout {
             bounds,
             state,
             pressed: false,
+            last: None,
         }
+    }
+}
+
+/// A cheap signature of what the tuner shows (to detect changes)
+fn tuner_signature(state: &TunerState) -> (i32, String, i32, bool) {
+    match state.current() {
+        Some(d) => {
+            let nd = note_display(&d);
+            (
+                d.cents_offset.round() as i32,
+                format!("{}{}", nd.letter, if nd.sharp { "#" } else { "" }),
+                d.octave,
+                state.enabled(),
+            )
+        }
+        None => (i32::MIN, String::new(), i32::MIN, state.enabled()),
     }
 }
 
@@ -344,7 +363,14 @@ impl Widget for TunerReadout {
         self.bounds
     }
     fn update(&mut self, _canvas: &mut Canvas) -> bool {
-        self.state.lock().unwrap().sync_enabled()
+        let mut state = self.state.lock().unwrap();
+        let mut changed = state.sync_enabled();
+        let sig = tuner_signature(&state);
+        if self.last.as_ref() != Some(&sig) {
+            self.last = Some(sig);
+            changed = true;
+        }
+        changed
     }
 
     fn on_pointer(&mut self, event: PointerEvent) {
@@ -526,6 +552,9 @@ impl Widget for TunerOverlay {
     fn is_visible(&self) -> bool {
         self.state.lock().unwrap().overlay_open()
     }
+    fn update(&mut self, _canvas: &mut Canvas) -> bool {
+        self.state.lock().unwrap().sync_enabled()
+    }
     fn on_pointer(&mut self, event: PointerEvent) {
         match event.kind {
             MouseEventType::Down => self.pressed = true,
@@ -700,6 +729,47 @@ impl Widget for TunerOverlay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tuner_signature_changes_only_when_displayed_data_changes() {
+        let state = TunerState::new_without_detector();
+        let a = tuner_signature(&state);
+        // No data: signature is stable
+        assert_eq!(a, tuner_signature(&state));
+        // New data → different signature
+        let data = TunerData {
+            note: TunerNote::A,
+            octave: 2,
+            cents_offset: 3.0,
+        };
+        {
+            // set_data without detector writes the test slot
+            let mut state = TunerState::new_without_detector();
+            state.set_data(Some(TunerData {
+                note: TunerNote::A,
+                octave: 2,
+                cents_offset: 3.0,
+            }));
+            let b = tuner_signature(&state);
+            assert_ne!(a, b);
+            assert_eq!(b, tuner_signature(&state));
+            // A sub-cent change does not change the rounded signature
+            state.set_data(Some(TunerData {
+                note: TunerNote::A,
+                octave: 2,
+                cents_offset: 3.2,
+            }));
+            assert_eq!(b, tuner_signature(&state));
+            // A change of cents by 1 does
+            state.set_data(Some(TunerData {
+                note: TunerNote::A,
+                octave: 2,
+                cents_offset: 4.0,
+            }));
+            assert_ne!(b, tuner_signature(&state));
+        }
+        let _ = data;
+    }
 
     #[test]
     fn tune_state_thresholds() {

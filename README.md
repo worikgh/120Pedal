@@ -1,12 +1,10 @@
 # 120Pedal - MIDI Guitar Pedal Controller 🎸
 
-![under construction](under-construction.png)
-
-**THIS BARELY WORKS**
-
 A system to control simulated guitar pedals using a MIDI foot controller. Designed primarily for Raspberry Pi 4/5, it allows real-time switching of audio effects via Jack audio connections.
 
 ![GUI Screenshot](GUI.png)
+
+*The main screen (1280x640 touch screen): LIVE/EDIT toggle, tuner read-out, settings (gear), MUTE, and one card per effect with a drag fader.*
 
 ## Key Features
 - Real-time audio routing (<100ms latency)
@@ -364,25 +362,97 @@ The settings overlay (the gear button in the top bar) stores two options in
 `PEDALS/.settings`:
 
 ```json
-{"master":0.8,"tuner_enabled":true}
+{"master":0.8,"tuner_enabled":true,"brightness":60}
 ```
 
 - `master` — master volume `0.0`..`1.0`, sent to the mixer as OSC `/M/<value>`.
 - `tuner_enabled` — `true`/`false`; when `false` the tuner shows `TUNER OFF` and
   its audio detector is stopped.
+- `brightness` — optional screen brightness as a percentage `1`..`100`.  It is
+  written to the Linux backlight device (`/sys/class/backlight/*/brightness`,
+  on the Pi `panel_backlight@0`, max 31) and re-applied at start-up.  It is never
+  allowed below 1% so the screen cannot go completely dark.  Omit it (or delete
+  the file) to leave the hardware brightness alone.
+
+The brightness control needs write access to the backlight file.  On Raspberry Pi
+OS the stock udev rule already gives it to the `video` group, so running the GUI as
+a user in `video` (the default `puppy` user is) is enough.  On another system add
+`/etc/udev/rules.d/60-backlight.rules`:
+
+```
+SUBSYSTEM=="backlight", ACTION=="add", RUN+="/bin/chgrp video /sys%p/brightness", RUN+="/bin/chmod g+w /sys%p/brightness"
+```
+
+then `sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=backlight`
+and `sudo usermod -aG video <user>`.  If no backlight device exists the row shows
+`not available` and the rest of Settings works as usual.
 
 The overlay also has a **RESTART MIDI DRIVER** button, which runs
 `examples/sinco_pedal` to restart the `read_midi | translate_midi | jack_midi`
 pipeline.  A missing or malformed `.settings` file is not fatal: the GUI logs a
 warning and uses the defaults (`master` 1.0, tuner on).
 
+## Using the GUI
+
+![Settings overlay](gui_settings.png)
+
+*Settings overlay: master volume, tuner switch, restart MIDI driver.*
+
+![Tuner overlay](gui_tuner.png)
+
+*Full-screen tuner overlay: tap the tuner read-out to open, tap anywhere to close.*
+
+- **LIVE / EDIT** — the selected half is filled in its colour, outlined, and the
+  MIDI-driver LED sits beside the LIVE label.  Tapping switches mode (running the
+  `-c` command); the button shows `SWITCHING...` then `SWITCH FAILED` if the command
+  fails, and reverts.
+- **Tuner read-out** — note, octave and cents while a note is playing; the small dot
+  to its right is the MIDI-driver status (filled green = running, red ring with a
+  cross = stopped).  Tap the read-out for the full-screen tuner.
+- **Gear** — opens Settings: master volume (`/M/<value>` to the mixer), screen
+  brightness, tuner on/off, and a button to restart the MIDI driver pipeline.
+- **MUTE** — toggles the mixer mute; the speaker icon is crossed out and the
+  button is outlined when muted (`MUTED`).
+- **Effect cards** — header with slot number, name (from `PEDALS/.names`), and an
+  `ACTIVE` badge on the slot the foot controller last selected.  Drag the fader to
+  set the volume; the percentage and bar above it update live.
+- **Headless snapshots** — `qzn3t-gui -c <cmd> -x 1280 -y 640 --pedals-dir <dir>
+  --screenshot out.bmp` (with `SDL_VIDEODRIVER=dummy SDL_RENDER_DRIVER=software`)
+  writes one frame; `--click x,y`, `--tuner-open`, `--tuner-demo A,4,12` script
+  interactions for review.
+
+## Manually testing on the Pi
+
+Checklist after a GUI change (run on the Pi with the touch screen):
+
+1. **Touch accuracy** — tap near the top and bottom edges of a fader, the mode
+   toggle and the MUTE button; the pressed widget is captured, so a drag that
+   leaves the fader still follows the finger and a release outside cancels a button.
+2. **Rotation** — the 1280x640 landscape screen is rotated on the 720x1280 DSI
+   panel; touch positions must match what is drawn at all four corners.
+3. **Hot-unplug MIDI** — unplug the MIDI foot controller: the status dot turns to
+   the red ring/cross within ~1 s; replug, or use Settings -> RESTART MIDI DRIVER,
+   and it returns to green.
+4. **External state edit** — while the GUI runs, change `selected` in
+   `PEDALS/.state` (or press a foot switch): the ACTIVE badge and outline move;
+   an invalid `.state` stops the GUI with the reason on screen.
+5. **Bad files at start-up** — stop the GUI, corrupt `PEDALS/.state` or
+   `PEDALS/.names`, start it: `Cannot start 120Pedal` with the reason; fix and restart.
+6. **Edit/Live switch** — tap EDIT (starts `mod-ui`, stops the MIDI driver), then
+   LIVE again; a failing `-c` command shows `SWITCH FAILED` and keeps the old mode.
+7. **Settings** — master volume moves the mixer level and persists in
+   `PEDALS/.settings`; the brightness slider dims/brightens the panel and the
+   value survives a restart; tuner off shows `TUNER OFF` everywhere.
+
 ## Troubleshooting
 - Ensure Jack is running before starting mod-host
 - Verify your audio interface is properly detected
 - Check MIDI device permissions
-- Using SSH log into the Pi and `tail /tmp/gui.log` (**TODO: Integrate with systemd logging**)
+- Use `journalctl --user -u 120pedal-gui -f` to follow the GUI log
+  (`run.sh` pipes it to `systemd-cat -t qzn3t`)
 - "Cannot start 120Pedal" on screen: the message says what is wrong with
-  `PEDALS/.state` — see [Pedal State File](#pedal-state-file-pedalsstate)
+  `PEDALS/.state` or `PEDALS/.names` — see
+  [Pedal State File](#pedal-state-file-pedalsstate)
 
 ## Non-LV2 Effects
 

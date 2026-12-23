@@ -569,6 +569,8 @@ pub struct EffectStrip {
     /// State changed since the last write to disk (volume moved)
     state_dirty: bool,
     initialised: bool,
+    /// A pointer event touched a card since the last `poll`
+    input_dirty: bool,
 }
 
 impl EffectStrip {
@@ -588,6 +590,7 @@ impl EffectStrip {
             state_rx,
             state_dirty: false,
             initialised: false,
+            input_dirty: false,
         }
     }
 
@@ -653,6 +656,7 @@ impl EffectStrip {
                 eprintln!("Error gui:  Cannot write state: {err}");
             }
         }
+        dirty |= std::mem::take(&mut self.input_dirty);
         dirty
     }
 }
@@ -672,6 +676,7 @@ impl Widget for EffectStrip {
         });
         if let Some(i) = target {
             self.cards[i].on_pointer(event);
+            self.input_dirty = true;
         }
     }
 
