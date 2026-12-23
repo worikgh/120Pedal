@@ -14,7 +14,6 @@ use send_osc::OscSender;
 use simple::{Event, Rect, event::MouseEventType, hide_mouse};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::env;
 use std::error::Error;
 use std::fs::metadata;
@@ -23,6 +22,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::exit;
 use std::rc::Rc;
+use std::path::Path;
 use std::sync::mpsc;
 use std::sync::mpsc::Receiver;
 use std::sync::mpsc::{Sender, channel};
@@ -32,7 +32,6 @@ use std::sync::{
 };
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use sysinfo::System;
 use tuner::TunerArgs;
 use tuner::TunerData;
 use tuner::TunerNote;
@@ -374,10 +373,10 @@ impl MuteButton {
     }
 }
 impl TouchRectFn for MuteButton {
-    fn event(&mut self, event_type: MouseEventType, _x: f32, _y: f32) {
-        self.mouse_in = true;
+    fn event(&mut self, event_type: MouseEventType, x: f32, y: f32) {
+        self.mouse_in = self.point_inside(x, y);
         if event_type == MouseEventType::Up {
-            if self.pressed {
+            if self.pressed && self.mouse_in {
                 // Take action
                 self.muted = !self.muted;
                 let value = if self.muted { 0.0 } else { 1.0 };
@@ -482,15 +481,17 @@ impl AdjButton {
     }
 }
 impl TouchRectFn for AdjButton {
-    fn event(&mut self, event_type: MouseEventType, _x: f32, _y: f32) {
-        self.mouse_in = true;
+    fn event(&mut self, event_type: MouseEventType, x: f32, y: f32) {
+        self.mouse_in = self.point_inside(x, y);
         if self.pressed && event_type == MouseEventType::Up {
-            let old_value = *self.target.value.borrow();
-            let new_value = old_value + (self.value.value() as f32 / 127.0);
-            let new_value = new_value.clamp(0.0, 1.0);
-            *self.target.value.borrow_mut() = new_value;
-            let osc_msg = format!("/v/{}", self.target.idx);
-            send_f32_osc(&self.target.osc, osc_msg.as_str(), new_value);
+            if self.mouse_in {
+                let old_value = *self.target.value.borrow();
+                let new_value = old_value + (self.value.value() as f32 / 127.0);
+                let new_value = new_value.clamp(0.0, 1.0);
+                *self.target.value.borrow_mut() = new_value;
+                let osc_msg = format!("/v/{}", self.target.idx);
+                send_f32_osc(&self.target.osc, osc_msg.as_str(), new_value);
+            }
             self.pressed = false;
         } else if event_type == MouseEventType::Down {
             self.pressed = true;
@@ -713,10 +714,9 @@ impl Slider {
         let value = *self.slider_state.value.borrow();
         let height = self.corners[3];
         let cnr_y = self.corners[1];
-        let mouse_v = 1.0 - (y - cnr_y) / height;
-        assert!(mouse_v > 0.0);
+        let mouse_v = (1.0 - (y - cnr_y) / height).clamp(0.0, 1.0);
         let delta_v = mouse_v - value;
-        let new_v = value + delta_v / 2.0;
+        let new_v = (value + delta_v / 2.0).clamp(0.0, 1.0);
         let osc_msg = format!("/v/{}", self.slider_state.idx);
         send_f32_osc(&self.slider_state.osc, &osc_msg, new_v);
         *self.slider_state.value.borrow_mut() = new_v;
@@ -972,7 +972,11 @@ struct MainCommandRect {
     qzn3t_beacon: Arc<AtomicBool>,
     // True when the mouse pointer is in the button
     mouse_in: bool,
+    // When the MIDI driver was last checked
+    last_checked: Option<Instant>,
 }
+/// How often to re-check whether the MIDI driver is running
+const BEACON_INTERVAL: Duration = Duration::from_secs(1);
 impl MainCommandRect {
     /// This runs the command from MainTouchRect.  The command takes
     /// one `bool` argument.  If `true` it will run `qzn3t` otherwise
@@ -1001,17 +1005,6 @@ impl MainCommandRect {
     }
 
     fn new(width: f32, height: f32, command: String) -> Self {
-        // Set up thread to monitor Qzn3t health
-        let qzn3t_beacon_read = Arc::new(AtomicBool::new(false));
-        let qzn3t_beacon_write = Arc::clone(&qzn3t_beacon_read);
-        let _jh = std::thread::spawn(move || {
-            loop {
-                let qz3t_beacon_value = qzn3t_running();
-                qzn3t_beacon_write.store(qz3t_beacon_value, Ordering::Relaxed);
-                thread::sleep(Duration::from_millis(100));
-            }
-        });
-
         Self {
             corners: [0.0, 0.0, width, height],
             pressed: false,
@@ -1020,9 +1013,23 @@ impl MainCommandRect {
             command,
             mode: CommandMode::LiveMode,
             valid: true,
-            //jh,
-            qzn3t_beacon: qzn3t_beacon_read,
+            qzn3t_beacon: Arc::new(AtomicBool::new(false)),
             mouse_in: false,
+            last_checked: None,
+        }
+    }
+
+    /// Re-check whether the MIDI driver is running, at most once per
+    /// `BEACON_INTERVAL`, and update `valid` / `qzn3t_beacon`.
+    fn check_beacon(&mut self) {
+        let due = self
+            .last_checked
+            .is_none_or(|t| t.elapsed() >= BEACON_INTERVAL);
+        if due {
+            let running = qzn3t_running();
+            self.qzn3t_beacon.store(running, Ordering::Relaxed);
+            self.valid = running;
+            self.last_checked = Some(Instant::now());
         }
     }
 }
@@ -1059,7 +1066,7 @@ impl TouchRectFn for MainCommandRect {
     // MainCommandRect
     fn paint(&mut self, app: &mut App) {
         let valid = match self.mode {
-            CommandMode::LiveMode => self.qzn3t_beacon.load(Ordering::Relaxed),
+            CommandMode::LiveMode => self.valid,
             CommandMode::EditMode => true,
         };
 
@@ -1121,10 +1128,7 @@ impl TouchRectFn for MainCommandRect {
         };
     }
     fn tick(&mut self, app: &mut App) {
-        let valid = self.qzn3t_beacon.load(Ordering::Relaxed);
-        if valid != self.valid {
-            self.valid = valid;
-        }
+        self.check_beacon();
         self.paint(app);
     }
 
@@ -1231,6 +1235,12 @@ struct CmdArgs {
 
     #[arg(short = 'y')]
     height: Option<u16>,
+
+    #[arg(
+        long,
+        help = "Directory holding the PedalState file (default: PEDALS in the repository root, or $QZN3T_PEDALS_DIR)"
+    )]
+    pub pedals_dir: Option<PathBuf>,
 }
 
 /// Monitor the PedalState file to see if the selected effect has been
@@ -1304,23 +1314,38 @@ fn point_inside_corners(x: f32, y: f32, corners: [f32; 4]) -> bool {
     x > l && x <= l + w && y > t && y <= t + h
 }
 
-/// Check if the Qzn3t pedal  simulator is running
+/// Check if the Qzn3t pedal  simulator is running.
+///
+/// Scans `/proc/<pid>/comm` for the three MIDI driver processes.  This
+/// is much cheaper than `sysinfo::System::new_all()`, which is called
+/// periodically while the GUI is running.
 fn qzn3t_running() -> bool {
-    let mut sys = System::new_all();
-    sys.refresh_all();
-    let mut c: HashSet<String> = HashSet::new();
-    for process in sys.processes().values() {
-        if let Some(process_name) = process.name().to_str() {
-            if process_name == "read_midi" {
-                c.insert("read_midi".to_string());
-            } else if process_name == "jack_midi" {
-                c.insert("jack_midi".to_string());
-            } else if process_name == "translate_midi" {
-                c.insert("translate_midi".to_string());
+    let mut found = [false; 3];
+    const NAMES: [&str; 3] = ["read_midi", "jack_midi", "translate_midi"];
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str() else {
+            continue;
+        };
+        if !pid.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let comm = Path::new("/proc").join(pid).join("comm");
+        let Ok(bytes) = std::fs::read(&comm) else {
+            continue;
+        };
+        let comm = String::from_utf8_lossy(&bytes);
+        let comm = comm.trim_end_matches('\n');
+        for (i, n) in NAMES.iter().enumerate() {
+            if comm == *n {
+                found[i] = true;
             }
         }
     }
-    c.contains("jack_midi") && c.contains("translate_midi") && c.contains("read_midi")
+    found.iter().all(|f| *f)
 }
 
 /// Turn the `corners` array or 0..1 coordinates to pixel coordinates
@@ -1338,12 +1363,42 @@ fn pixel_boundary(corners: [f32; 4], app: &App) -> (i32, i32, u32, u32) {
     (x, y, w, h)
 }
 
-/// Global access to the PedalState directory
+/// The PedalState directory.
+///
+/// Overridden by the `QZN3T_PEDALS_DIR` environment variable (or
+/// `--pedals-dir`).  Otherwise it is `PEDALS` next to the directory
+/// containing the executable's parent project (the repository layout:
+/// `<repo>/gui/target/release/qzn3t-gui` -> `<repo>/PEDALS`), falling
+/// back to `../PEDALS` relative to the current directory.
 fn pedals_dir() -> PathBuf {
-    // Set up display of pedals and volume
+    if let Some(dir) = env::var_os("QZN3T_PEDALS_DIR").filter(|d| !d.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    if let Ok(exe) = env::current_exe() {
+        // exe lives in <repo>/gui/target/release (or debug); go up to <repo>
+        for ancestor in exe.ancestors().skip(1) {
+            if ancestor.file_name() == Some(std::ffi::OsStr::new("gui")) {
+                let candidate = ancestor.join("../PEDALS");
+                if let Ok(p) = candidate.canonicalize() {
+                    return p;
+                }
+                break;
+            }
+        }
+    }
     let mut pedals_dir = env::current_dir().expect("Failed to get current dir");
     pedals_dir.push("../PEDALS");
     pedals_dir.canonicalize().expect("Failed to resolve path")
+}
+
+/// Parse the pedals directory from the command line or environment
+fn set_pedals_dir(explicit: Option<PathBuf>) -> Result<(), Box<dyn Error>> {
+    let dir = explicit.map(Into::into).or_else(|| env::var_os("QZN3T_PEDALS_DIR"));
+    if let Some(dir) = dir.filter(|d| !d.is_empty()) {
+        // SAFETY: called before any other threads are started
+        unsafe { env::set_var("QZN3T_PEDALS_DIR", dir) };
+    }
+    Ok(())
 }
 
 /// Send an OSC message
@@ -1355,8 +1410,8 @@ fn send_f32_osc(osc: &Rc<OscSender>, msg: &str, value: f32) {
 
 /// The starting point
 fn inner_main() -> Result<(), Box<dyn Error>> {
-    let _ = qzn3t_running();
-    let args = CmdArgs::parse();
+    let mut args = CmdArgs::parse();
+    set_pedals_dir(args.pedals_dir.take())?;
 
     // The  command that starts the qzn3t pedals
     let command = args.cmd;
