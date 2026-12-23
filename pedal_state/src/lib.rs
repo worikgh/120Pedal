@@ -369,3 +369,179 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Optional display names and colours: `PEDALS/.names`
+// ---------------------------------------------------------------------------
+
+/// Display name and optional colour for one effect slot.
+#[derive(Serialize, Clone, Deserialize, Debug, PartialEq)]
+pub struct SlotName {
+    pub name: String,
+    /// `#rrggbb` or `#rrggbbaa`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colour: Option<String>,
+}
+
+/// Optional per-slot display names, read from `PEDALS/.names`.
+///
+/// JSON object keyed by the slot number as a string:
+/// ```json
+/// {"1": {"name": "Chorus"}, "2": {"name": "Overdrive", "colour": "#e55353"}}
+/// ```
+/// Slots without an entry fall back to "Effect N" in the GUI.
+pub type SlotNames = HashMap<u8, SlotName>;
+
+/// Path of the optional names file
+pub fn names_path(pedal_dir: &Path) -> PathBuf {
+    PathBuf::from(pedal_dir).join(".names")
+}
+
+fn is_hex_colour(s: &str) -> bool {
+    let hex = s.strip_prefix('#').unwrap_or("");
+    (hex.len() == 6 || hex.len() == 8) && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Check the contents of a names file.  Returns one message per problem.
+pub fn validate_names(names: &SlotNames) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut slots: Vec<u8> = names.keys().copied().collect();
+    slots.sort_unstable();
+    for slot in slots {
+        let entry = &names[&slot];
+        let name = entry.name.trim();
+        if name.is_empty() {
+            problems.push(format!("slot {slot}: name is empty"));
+        } else if name.chars().count() > 24 {
+            problems.push(format!(
+                "slot {slot}: name is longer than 24 characters (got {})",
+                name.chars().count()
+            ));
+        }
+        if let Some(colour) = &entry.colour
+            && !is_hex_colour(colour)
+        {
+            problems.push(format!(
+                "slot {slot}: colour must be #rrggbb or #rrggbbaa (got {colour:?})"
+            ));
+        }
+    }
+    problems
+}
+
+/// Read and validate `PEDALS/.names`.  Returns `Ok(None)` when there is
+/// no names file (names are optional).
+pub fn load_names(pedal_dir: &Path) -> Result<Option<SlotNames>, StateError> {
+    let path = names_path(pedal_dir);
+    let mut file = match OpenOptions::new().read(true).open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(StateError::Io(path, e.to_string())),
+    };
+    let _ = file.lock_shared();
+    let mut json = String::new();
+    if let Err(e) = file.read_to_string(&mut json) {
+        return Err(StateError::Io(path, e.to_string()));
+    }
+    // The JSON object keys are decimal slot numbers
+    let raw: HashMap<String, SlotName> = serde_json::from_str(&json)
+        .map_err(|e| StateError::Parse(path.clone(), e.to_string()))?;
+    let mut names = SlotNames::new();
+    let mut problems = Vec::new();
+    for (key, value) in raw {
+        match key.trim().parse::<u8>() {
+            Ok(slot) if slot >= 1 => {
+                names.insert(slot, value);
+            }
+            _ => problems.push(format!(
+                "key {key:?} is not a slot number (expected 1..=255)"
+            )),
+        }
+    }
+    problems.extend(validate_names(&names));
+    if !problems.is_empty() {
+        return Err(StateError::Invalid(path, problems));
+    }
+    Ok(Some(names))
+}
+
+/// Parse a `#rrggbb` / `#rrggbbaa` colour into RGBA bytes
+pub fn parse_colour(s: &str) -> Option<[u8; 4]> {
+    if !is_hex_colour(s) {
+        return None;
+    }
+    let hex = s.strip_prefix('#').unwrap_or("");
+    let byte = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
+    Some([
+        byte(0)?,
+        byte(2)?,
+        byte(4)?,
+        if hex.len() == 8 { byte(6)? } else { 0xff },
+    ])
+}
+
+#[cfg(test)]
+mod names_tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "pedal-names-test-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn missing_names_file_is_none() {
+        let dir = temp_dir("missing");
+        assert_eq!(load_names(&dir).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loads_names_and_colours() {
+        let dir = temp_dir("ok");
+        std::fs::write(
+            dir.join(".names"),
+            r##"{"1":{"name":"Chorus"},"2":{"name":"Overdrive","colour":"#e55353"}}"##,
+        )
+        .unwrap();
+        let names = load_names(&dir).unwrap().unwrap();
+        assert_eq!(names[&1].name, "Chorus");
+        assert_eq!(names[&1].colour, None);
+        assert_eq!(names[&2].colour.as_deref(), Some("#e55353"));
+        assert_eq!(parse_colour("#e55353"), Some([0xe5, 0x53, 0x53, 0xff]));
+        assert_eq!(parse_colour("#11223380"), Some([0x11, 0x22, 0x33, 0x80]));
+        assert_eq!(parse_colour("red"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_bad_keys_names_and_colours() {
+        let dir = temp_dir("bad");
+        std::fs::write(
+            dir.join(".names"),
+            r##"{"0":{"name":"Zero"},"x":{"name":"Nope"},"1":{"name":"  "},"2":{"name":"Ok","colour":"red"}}"##,
+        )
+        .unwrap();
+        let msg = load_names(&dir).unwrap_err().to_string();
+        assert!(msg.contains("not a slot number"), "{msg}");
+        assert!(msg.contains("name is empty"), "{msg}");
+        assert!(msg.contains("colour must be"), "{msg}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_bad_json_and_long_name() {
+        let dir = temp_dir("badjson");
+        std::fs::write(dir.join(".names"), "{oops").unwrap();
+        assert!(load_names(&dir).unwrap_err().to_string().contains("not valid JSON"));
+        let long = "x".repeat(30);
+        std::fs::write(dir.join(".names"), format!(r#"{{"1":{{"name":"{long}"}}}}"#)).unwrap();
+        assert!(load_names(&dir).unwrap_err().to_string().contains("longer than 24"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

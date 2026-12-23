@@ -157,15 +157,71 @@ pub struct TunerState {
     overlay_open: bool,
     /// Data used when there is no detector (tests)
     test_data: Mutex<Option<TunerData>>,
+    /// On/off switch shared with the Settings overlay.  The detector
+    /// threads are stopped while disabled.
+    control: Option<Arc<Mutex<crate::settings::TunerControl>>>,
+    /// Whether the detector was running on the last `sync_enabled`
+    running: bool,
 }
 
 impl TunerState {
+    /// Enabled tuner with no settings link (tests, `--tuner-demo`)
+    #[allow(dead_code)]
     pub fn new() -> Self {
         Self {
             detector: Some(Detector::start()),
             overlay_open: false,
             test_data: Mutex::new(None),
+            control: None,
+            running: true,
         }
+    }
+
+    /// Tuner controlled by the Settings switch.  The detector threads
+    /// are started only if `enabled`; `sync_enabled` stops/starts them
+    /// when the switch changes.
+    pub fn new_controlled(control: Arc<Mutex<crate::settings::TunerControl>>) -> Self {
+        let enabled = control.lock().unwrap().enabled;
+        Self {
+            detector: if enabled {
+                Some(Detector::start())
+            } else {
+                None
+            },
+            overlay_open: false,
+            test_data: Mutex::new(None),
+            control: Some(control),
+            running: enabled,
+        }
+    }
+
+    /// Start or stop the detector to match the Settings switch.
+    /// Returns true if the state changed (for repaint decisions).
+    pub fn sync_enabled(&mut self) -> bool {
+        let Some(control) = self.control.as_ref() else {
+            return false;
+        };
+        let enabled = control.lock().unwrap().enabled;
+        if enabled == self.running {
+            return false;
+        }
+        self.running = enabled;
+        if enabled {
+            if self.detector.is_none() {
+                self.detector = Some(Detector::start());
+            }
+        } else if let Some(mut d) = self.detector.take() {
+            d.stop();
+        }
+        true
+    }
+
+    /// Whether the tuner is switched on in settings
+    pub fn enabled(&self) -> bool {
+        self.control
+            .as_ref()
+            .map(|c| c.lock().unwrap().enabled)
+            .unwrap_or(true)
     }
 
     /// State without detector threads (tests)
@@ -175,6 +231,8 @@ impl TunerState {
             detector: None,
             overlay_open: false,
             test_data: Mutex::new(None),
+            control: None,
+            running: false,
         }
     }
 
@@ -285,6 +343,9 @@ impl Widget for TunerReadout {
     fn bounds(&self) -> RectF {
         self.bounds
     }
+    fn update(&mut self, _canvas: &mut Canvas) -> bool {
+        self.state.lock().unwrap().sync_enabled()
+    }
 
     fn on_pointer(&mut self, event: PointerEvent) {
         match event.kind {
@@ -309,7 +370,21 @@ impl Widget for TunerReadout {
         };
         canvas.fill_rounded(b, theme.radius() * 0.8, heat);
 
-        let data = self.state.lock().unwrap().current();
+        let state = self.state.lock().unwrap();
+        if !state.enabled() {
+            canvas.text(
+                "TUNER OFF",
+                b.inset(theme.pad()),
+                FONT_SANS_BOLD,
+                theme.font_body(),
+                TEXT_DIM,
+                Align::Center,
+                VAlign::Middle,
+            );
+            return;
+        }
+        let data = state.current();
+        drop(state);
         match data {
             None => {
                 canvas.text(
@@ -468,7 +543,31 @@ impl Widget for TunerOverlay {
         let b = self.bounds;
         canvas.fill(b, BG);
 
-        let data = self.state.lock().unwrap().current();
+        let state = self.state.lock().unwrap();
+        if !state.enabled() {
+            let msg = RectF::new(b.x, b.y, b.w, b.center_y() + theme.px(10.0));
+            canvas.text(
+                "TUNER OFF",
+                msg,
+                FONT_SANS_BOLD,
+                theme.font_large(),
+                TEXT_DIM,
+                Align::Center,
+                VAlign::Bottom,
+            );
+            canvas.text(
+                "TAP TO CLOSE",
+                RectF::new(b.x, b.center_y() + theme.px(10.0), b.w, b.h * 0.4),
+                FONT_SANS,
+                theme.font_body(),
+                TEXT_DIM,
+                Align::Center,
+                VAlign::Top,
+            );
+            return;
+        }
+        let data = state.current();
+        drop(state);
         let Some(ref d) = data else {
             let msg = RectF::new(b.x, b.y, b.w, b.center_y() + theme.px(10.0));
             canvas.text(

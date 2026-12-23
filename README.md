@@ -334,6 +334,48 @@ than there are pedals, fewer volume controls appear; add the missing `[slot, 0.5
 to get them back.  A fresh template with the four standard slots is in
 `examples/PedalState.json`.
 
+### Effect names and colours (`PEDALS/.names`, optional)
+
+To show real names instead of "Effect 1", "Effect 2", ... on the cards — and
+optionally give each slot its own accent colour — create `PEDALS/.names` next to
+`.state`:
+
+```json
+{"1": {"name": "Chorus"},
+ "2": {"name": "Overdrive", "colour": "#e55353"},
+ "3": {"name": "Tremolo", "colour": "#7a5cff"},
+ "4": {"name": "Delay", "colour": "#e5a53d"}}
+```
+
+- Keys are slot numbers as strings (`"1"`..`"255"`); a slot without an entry keeps
+  the "Effect N" fallback.
+- `name` is required for each entry, 1–24 characters.
+- `colour` is optional: `#rrggbb` or `#rrggbbaa`; it tints the slot number, the
+  selected card outline, the ACTIVE badge and the fader.  Light colours get dark
+  text and dark colours get light text automatically.
+- Like `.state`, the file is checked at start-up: a malformed file (bad JSON, a
+  key that is not a slot number, an empty/too-long name, a bad colour) stops the
+  GUI with the same `Cannot start 120Pedal` screen explaining what to fix.
+- The file is not created automatically and is ignored by Git (`PEDALS/*`).
+
+### GUI settings (`PEDALS/.settings`)
+
+The settings overlay (the gear button in the top bar) stores two options in
+`PEDALS/.settings`:
+
+```json
+{"master":0.8,"tuner_enabled":true}
+```
+
+- `master` — master volume `0.0`..`1.0`, sent to the mixer as OSC `/M/<value>`.
+- `tuner_enabled` — `true`/`false`; when `false` the tuner shows `TUNER OFF` and
+  its audio detector is stopped.
+
+The overlay also has a **RESTART MIDI DRIVER** button, which runs
+`examples/sinco_pedal` to restart the `read_midi | translate_midi | jack_midi`
+pipeline.  A missing or malformed `.settings` file is not fatal: the GUI logs a
+warning and uses the defaults (`master` 1.0, tuner on).
+
 ## Troubleshooting
 - Ensure Jack is running before starting mod-host
 - Verify your audio interface is properly detected

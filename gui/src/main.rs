@@ -4,8 +4,9 @@ extern crate simple;
 use crate::app::App;
 use clap::Parser;
 use controls::{CommandMode, DriverHealth, ModeToggle, MuteButton, StatusLed};
-use effects::{EffectCard, EffectChannel, EffectStrip, effect_name};
+use effects::{EffectCard, EffectChannel, EffectStrip, effect_colour, effect_name};
 use send_osc::OscSender;
+use settings::{SettingsButton, SettingsOverlay, SettingsState, TunerControl};
 use simple::hide_mouse;
 use std::env;
 use std::error::Error;
@@ -24,6 +25,7 @@ mod effects;
 mod input;
 mod rect;
 mod send_osc;
+mod settings;
 mod theme;
 mod tuner;
 mod widget;
@@ -45,6 +47,7 @@ pub struct Layout {
     pub bar: RectF,
     pub mode: RectF,
     pub tuner: RectF,
+    pub settings: RectF,
     pub mute: RectF,
     /// The area below the top bar holding the effect cards
     pub body: RectF,
@@ -63,6 +66,10 @@ pub fn layout(width: u16, height: u16, channels: usize) -> Layout {
     let but_w = (BUTTON_FRACTION * width as f32).round();
     let (mode, rest) = bar_inner.split_left(but_w);
     let (rest, mute) = rest.split_right(but_w);
+    // The settings gear button is square, just left of the mute button
+    let gear_w = bar_inner.h.min(but_w);
+    let (rest, settings) = rest.split_right(gear_w);
+    let (rest, _spacer) = rest.split_right(gap);
     let (tuner, _) = rest.inset_xy(gap, 0.0).split_top(bar_inner.h);
     let body = RectF::new(0.0, bar_h, width as f32, height as f32 - bar_h);
     let area = body.inset(theme.pad());
@@ -83,6 +90,7 @@ pub fn layout(width: u16, height: u16, channels: usize) -> Layout {
         bar,
         mode,
         tuner,
+        settings,
         mute,
         body,
         cards,
@@ -454,6 +462,16 @@ fn inner_main() -> Result<(), Box<dyn Error>> {
         }
     };
 
+    // Optional per-slot names/colours (`PEDALS/.names`).  A malformed
+    // file is also fatal at start-up, like the state file.
+    let slot_names = match pedal_state::load_names(&pedals_path) {
+        Ok(names) => names,
+        Err(err) => {
+            eprintln!("Error qzn3t_gui: {err}");
+            show_error_and_exit(dim, args.screenshot.as_deref(), &err.to_string());
+        }
+    };
+
     // Main window.
     let app = if let Some((width, height)) = dim {
         App::new("Qzn3t", width, height)
@@ -492,9 +510,24 @@ fn inner_main() -> Result<(), Box<dyn Error>> {
     };
     let osc = Arc::new(osc);
 
+    // Settings (master volume, tuner on/off, restart MIDI driver) live
+    // in `PEDALS/.settings`; the tuner detector follows the tuner switch.
+    let tuner_control = Arc::new(Mutex::new(TunerControl { enabled: true }));
+    let restart_script = pedals_path
+        .parent()
+        .map(|repo| repo.join("examples/sinco_pedal"))
+        .unwrap_or_else(|| PathBuf::from("examples/sinco_pedal"));
+    let settings_state = Arc::new(Mutex::new(SettingsState::new(
+        pedals_path.clone(),
+        osc.clone(),
+        restart_script.to_string_lossy().into_owned(),
+        tuner_control.clone(),
+    )));
+    let settings_button = SettingsButton::new(lay.settings, settings_state.clone());
+
     // Tuner state is shared between the compact read-out and the
     // full-screen overlay
-    let tuner_state = Arc::new(Mutex::new(TunerState::new()));
+    let tuner_state = Arc::new(Mutex::new(TunerState::new_controlled(tuner_control)));
     let tuner_readout = TunerReadout::new(lay.tuner, tuner_state.clone());
 
     let mute_button = MuteButton::new(osc.clone(), lay.mute);
@@ -513,12 +546,19 @@ fn inner_main() -> Result<(), Box<dyn Error>> {
     );
     let status_led = StatusLed::new(led_bounds, health.clone());
 
-    // Effect cards: one per channel, in slot order
+    // Effect cards: one per channel, in slot order.  The card's index
+    // is the slot number from the state (they need not be 1..n).
     let mut cards = Vec::new();
-    for (i, c) in pedal_state.choices.iter().enumerate() {
-        let idx = (i + 1) as u8;
-        let channel = std::rc::Rc::new(EffectChannel::new(osc.clone(), c.1, idx));
-        let card = EffectCard::new(lay.cards[i], &theme, idx, effect_name(idx, None), channel);
+    for (i, (slot, volume)) in pedal_state.choices.iter().enumerate() {
+        let slot = *slot;
+        let channel = std::rc::Rc::new(EffectChannel::new(osc.clone(), *volume, slot));
+        let card = EffectCard::new(
+            lay.cards[i],
+            &theme,
+            effect_name(slot, slot_names.as_ref()),
+            effect_colour(slot, slot_names.as_ref()),
+            channel,
+        );
         cards.push(card);
     }
     let effects_strip = EffectStrip::new(lay.body, pedal_state, cards, pedals_path.clone());
@@ -530,6 +570,7 @@ fn inner_main() -> Result<(), Box<dyn Error>> {
         Box::new(main_button),
         Box::new(tuner_readout),
         Box::new(status_led),
+        Box::new(settings_button),
         Box::new(mute_button),
     ];
     let mut scene = Scene::new(widgets);
@@ -541,6 +582,16 @@ fn inner_main() -> Result<(), Box<dyn Error>> {
         tuner_state.clone(),
     );
     scene.add_overlay(vec![Box::new(overlay)]);
+
+    // Full-screen Settings overlay (opened from the gear button)
+    let settings_overlay = SettingsOverlay::new(
+        RectF::new(0.0, 0.0, theme.width as f32, theme.height as f32),
+        settings_state.clone(),
+    );
+    // The tuner overlay is added first so settings sits above it if both
+    // were open; only the topmost visible overlay receives input and
+    // paints.
+    scene.add_overlay(vec![Box::new(settings_overlay)]);
 
     // Paint the background (top bar colour) then update the widgets so
     // their initial state is current before the first paint.
@@ -654,7 +705,7 @@ mod layout_tests {
         let osc = Arc::new(OscSender::new("127.0.0.1:0", "127.0.0.1:5020").unwrap());
         for (i, r) in l.cards.iter().enumerate() {
             let ch = std::rc::Rc::new(EffectChannel::new(osc.clone(), 0.5, (i + 1) as u8));
-            let card = EffectCard::new(*r, &theme, (i + 1) as u8, format!("Effect {}", i + 1), ch);
+            let card = EffectCard::new(*r, &theme, format!("Effect {}", i + 1), None, ch);
             // Card content fits
             let fader = card.fader_rect();
             assert!(r.contains_rect(&fader));
@@ -696,14 +747,14 @@ mod layout_tests {
         let theme = Theme::new(1280, 640);
         let l = layout(1280, 640, 2);
         let mut cards = Vec::new();
-        for (i, c) in state.choices.iter().enumerate() {
-            let idx = (i + 1) as u8;
+        for (i, (slot, volume)) in state.choices.iter().enumerate() {
+            let slot = *slot;
             cards.push(EffectCard::new(
                 l.cards[i],
                 &theme,
-                idx,
-                format!("Effect {idx}"),
-                std::rc::Rc::new(EffectChannel::new(osc.clone(), c.1, idx)),
+                format!("Effect {slot}"),
+                None,
+                std::rc::Rc::new(EffectChannel::new(osc.clone(), *volume, slot)),
             ));
         }
         let mut strip = EffectStrip::new(l.body, state.clone(), cards, dir.clone());

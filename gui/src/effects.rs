@@ -19,7 +19,7 @@ use crate::send_osc::OscSender;
 use crate::theme::{self, *};
 use crate::widget::Widget;
 use notify::{Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use pedal_state::{PedalState, read_state, write_state};
+use pedal_state::{PedalState, SlotNames, parse_colour, read_state, write_state};
 use simple::event::MouseEventType;
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -42,16 +42,44 @@ pub fn format_percent(value: f32) -> String {
     format!("{:.0}%", (value.clamp(0.0, 1.0) * 100.0).round())
 }
 
-/// The name to show for an effect slot.  Names are not yet part of the
-/// pedal state (Phase 3); fall back to "Effect N".
-pub fn effect_name(slot: u8, _name: Option<&str>) -> String {
-    format!("Effect {slot}")
+/// The name to show for an effect slot: the configured name from
+/// `PEDALS/.names` if there is one, else "Effect N".
+pub fn effect_name(slot: u8, names: Option<&SlotNames>) -> String {
+    match names.and_then(|n| n.get(&slot)) {
+        Some(entry) => entry.name.trim().to_string(),
+        None => format!("Effect {slot}"),
+    }
+}
+
+/// Optional accent colour for a slot (from `PEDALS/.names`); `None`
+/// means use the theme's default accent.
+pub fn effect_colour(slot: u8, names: Option<&SlotNames>) -> Option<Colour> {
+    names
+        .and_then(|n| n.get(&slot))
+        .and_then(|entry| entry.colour.as_deref())
+        .and_then(parse_colour)
 }
 
 /// MIDI volume value for a 0..1 slider value
 #[allow(dead_code)] // kept for the Phase 3 value display / settings
 pub fn midi_value(value: f32) -> u8 {
     (value.clamp(0.0, 1.0) * VOLUME_STEPS).round() as u8
+}
+
+/// Black or white text, whichever is more readable on `bg`
+pub fn contrast_text(bg: Colour) -> Colour {
+    // Rec. 709 relative luminance (sRGB values, sufficient for a
+    // black/white choice)
+    let lin = |c: u8| {
+        let c = c as f32 / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let lum = 0.2126 * lin(bg[0]) + 0.7152 * lin(bg[1]) + 0.0722 * lin(bg[2]);
+    if lum > 0.35 { TEXT_ON_ACCENT } else { TEXT }
 }
 
 /// Shared channel state for one effect: value, OSC and throttling
@@ -157,6 +185,8 @@ pub struct EffectCard {
     bounds: RectF,
     channel: Rc<EffectChannel>,
     name: String,
+    /// Accent colour override from `.names`; `None` = theme accent
+    accent: Option<Colour>,
     selected: Rc<RefCell<bool>>,
     fader: RectF,
     /// Touch capture is active and the finger is on the fader
@@ -169,8 +199,8 @@ impl EffectCard {
     pub fn new(
         bounds: RectF,
         theme: &Theme,
-        _idx: u8,
         name: String,
+        accent: Option<Colour>,
         channel: Rc<EffectChannel>,
     ) -> Self {
         let pad = theme.gap();
@@ -192,10 +222,17 @@ impl EffectCard {
             bounds,
             channel,
             name,
+            accent,
             selected: Rc::new(RefCell::new(false)),
             fader,
             dragging: false,
         }
+    }
+
+    /// The accent colour for this card: its `.names` colour or the
+    /// theme's default, with `mix` towards `with` (0 = pure accent)
+    fn accent_mix(&self, with: Colour, mix: f32) -> Colour {
+        theme::blend(self.accent.unwrap_or(ACCENT), with, mix)
     }
 
     #[allow(dead_code)]
@@ -290,8 +327,12 @@ impl Widget for EffectCard {
         // Card
         canvas.fill_rounded(b, radius, if selected { PANEL } else { BAR_BG });
         if selected {
-            canvas.stroke_rounded(b, radius, ACCENT);
-            canvas.stroke_rounded(b.inset(1.0), (radius - 1.0).max(0.0), ACCENT);
+            canvas.stroke_rounded(b, radius, self.accent.unwrap_or(ACCENT));
+            canvas.stroke_rounded(
+                b.inset(1.0),
+                (radius - 1.0).max(0.0),
+                self.accent.unwrap_or(ACCENT),
+            );
         }
 
         // ---- Header: slot number, name, ACTIVE badge ----
@@ -302,7 +343,11 @@ impl Widget for EffectCard {
             num_rect,
             FONT_SANS_BOLD,
             theme.font_heading(),
-            if selected { ACCENT } else { TEXT_DIM },
+            if selected {
+                self.accent.unwrap_or(ACCENT)
+            } else {
+                TEXT_DIM
+            },
             Align::Left,
             VAlign::Middle,
         );
@@ -316,13 +361,13 @@ impl Widget for EffectCard {
                 badge_w,
                 theme.px(18.0),
             );
-            canvas.fill_rounded(badge, theme.px(4.0), ACCENT);
+            canvas.fill_rounded(badge, theme.px(4.0), self.accent_mix(TEXT_ON_ACCENT, 0.0));
             canvas.text(
                 "ACTIVE",
                 badge,
                 FONT_SANS_BOLD,
                 theme.px(11.0),
-                TEXT_ON_ACCENT,
+                contrast_text(self.accent.unwrap_or(ACCENT)),
                 Align::Center,
                 VAlign::Middle,
             );
@@ -361,7 +406,11 @@ impl Widget for EffectCard {
             canvas.fill_rounded(
                 fill,
                 track_w / 2.0,
-                theme::blend(RECESSED, ACCENT, if selected { 0.65 } else { 0.38 }),
+                theme::blend(
+                    RECESSED,
+                    self.accent.unwrap_or(ACCENT),
+                    if selected { 0.65 } else { 0.38 },
+                ),
             );
         }
         // Thumb: chunky rounded bar across the track
@@ -379,7 +428,7 @@ impl Widget for EffectCard {
             if self.dragging {
                 WHITE
             } else if selected {
-                ACCENT
+                self.accent.unwrap_or(ACCENT)
             } else {
                 [0x5a, 0x64, 0x76, 0xff]
             },
@@ -439,9 +488,9 @@ impl Widget for EffectCard {
                 filled,
                 theme.px(2.0),
                 if selected {
-                    ACCENT
+                    self.accent.unwrap_or(ACCENT)
                 } else {
-                    theme::blend(RECESSED, ACCENT, 0.5)
+                    theme::blend(RECESSED, self.accent.unwrap_or(ACCENT), 0.5)
                 },
             );
         }
@@ -725,7 +774,7 @@ mod tests {
         let theme = Theme::new(1280, 640);
         let bounds = RectF::new(0.0, 200.0, 300.0, 440.0);
         let ch = Rc::new(EffectChannel::new(osc, 0.5, 1));
-        let mut card = EffectCard::new(bounds, &theme, 1, "Effect 1".into(), ch.clone());
+        let mut card = EffectCard::new(bounds, &theme, "Effect 1".into(), None, ch.clone());
         assert!(bounds.contains_rect(&card.fader));
         // The fader reaches close to the bottom of the card (no button row)
         let card_inner = bounds.inset_xy(theme.gap() * 0.75, theme.gap() * 0.5);
@@ -774,5 +823,24 @@ mod tests {
         assert!(!card.dragging);
         // Name fallback
         assert_eq!(effect_name(2, None), "Effect 2");
+        // Names from `.names` override the fallback
+        let mut names = SlotNames::new();
+        names.insert(
+            2,
+            pedal_state::SlotName {
+                name: "Overdrive".into(),
+                colour: Some("#e55353".into()),
+            },
+        );
+        assert_eq!(effect_name(2, Some(&names)), "Overdrive");
+        assert_eq!(
+            effect_colour(2, Some(&names)),
+            Some([0xe5, 0x53, 0x53, 0xff])
+        );
+        assert_eq!(effect_colour(1, Some(&names)), None);
+        assert_eq!(effect_name(1, Some(&names)), "Effect 1");
+        // Contrast helper picks black on light colours, white on dark
+        assert_eq!(contrast_text([0xf2, 0xf4, 0xf7, 0xff]), TEXT_ON_ACCENT);
+        assert_eq!(contrast_text([0x10, 0x12, 0x16, 0xff]), TEXT);
     }
 }
