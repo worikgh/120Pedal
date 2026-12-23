@@ -6,8 +6,8 @@
 //! to `Down` / `Move` / `Up` mouse events; there is no hover, so a widget
 //! only sees `Move` while a finger is down.
 
-use simple::event::MouseEventType;
 use simple::Event;
+use simple::event::MouseEventType;
 
 /// A pointer event in physical (screen) pixels
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -126,31 +126,65 @@ mod tests {
     #[test]
     fn captures_press_and_release_outside() {
         let mut ws = vec![
-            Dummy { r: RectF::new(0.0, 0.0, 100.0, 100.0), got: vec![] },
-            Dummy { r: RectF::new(50.0, 50.0, 100.0, 100.0), got: vec![] },
+            Dummy {
+                r: RectF::new(0.0, 0.0, 100.0, 100.0),
+                got: vec![],
+            },
+            Dummy {
+                r: RectF::new(50.0, 50.0, 100.0, 100.0),
+                got: vec![],
+            },
         ];
         let mut router = PointerRouter::new();
         // Press in the overlap: the later (topmost) widget wins
-        router.route(ev(MouseEventType::Down, 60.0, 60.0), &mut ws, |w| w.r, |w, e| w.got.push((e.kind, e.x, e.y)));
+        router.route(
+            ev(MouseEventType::Down, 60.0, 60.0),
+            &mut ws,
+            |w| w.r,
+            |w, e| w.got.push((e.kind, e.x, e.y)),
+        );
         assert_eq!(router.captured(), Some(1));
         assert_eq!(ws[0].got.len(), 0);
         assert_eq!(ws[1].got.len(), 1);
         // Move and release outside the widget still reach it
-        router.route(ev(MouseEventType::Move, 10.0, 10.0), &mut ws, |w| w.r, |w, e| w.got.push((e.kind, e.x, e.y)));
-        router.route(ev(MouseEventType::Up, 10.0, 10.0), &mut ws, |w| w.r, |w, e| w.got.push((e.kind, e.x, e.y)));
+        router.route(
+            ev(MouseEventType::Move, 10.0, 10.0),
+            &mut ws,
+            |w| w.r,
+            |w, e| w.got.push((e.kind, e.x, e.y)),
+        );
+        router.route(
+            ev(MouseEventType::Up, 10.0, 10.0),
+            &mut ws,
+            |w| w.r,
+            |w, e| w.got.push((e.kind, e.x, e.y)),
+        );
         assert_eq!(ws[0].got.len(), 0);
         assert_eq!(ws[1].got.len(), 3);
         assert_eq!(router.captured(), None);
         // A move with no capture goes nowhere
-        router.route(ev(MouseEventType::Move, 60.0, 60.0), &mut ws, |w| w.r, |w, e| w.got.push((e.kind, e.x, e.y)));
+        router.route(
+            ev(MouseEventType::Move, 60.0, 60.0),
+            &mut ws,
+            |w| w.r,
+            |w, e| w.got.push((e.kind, e.x, e.y)),
+        );
         assert_eq!(ws[1].got.len(), 3);
     }
 
     #[test]
     fn down_outside_captures_nothing() {
-        let mut ws = vec![Dummy { r: RectF::new(0.0, 0.0, 10.0, 10.0), got: vec![] }];
+        let mut ws = vec![Dummy {
+            r: RectF::new(0.0, 0.0, 10.0, 10.0),
+            got: vec![],
+        }];
         let mut router = PointerRouter::new();
-        router.route(ev(MouseEventType::Down, 20.0, 20.0), &mut ws, |w| w.r, |w, e| w.got.push((e.kind, e.x, e.y)));
+        router.route(
+            ev(MouseEventType::Down, 20.0, 20.0),
+            &mut ws,
+            |w| w.r,
+            |w, e| w.got.push((e.kind, e.x, e.y)),
+        );
         assert_eq!(router.captured(), None);
         assert!(ws[0].got.is_empty());
     }

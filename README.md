@@ -278,11 +278,69 @@ system:capture_1 effect_14:in
 effect_13:Out1 system:playback_1
 ```
 
+## Pedal State File (`PEDALS/.state`)
+
+The GUI and the MIDI driver share a small JSON file, `PEDALS/.state`, that records
+which effect slot is active and the volume of each slot.  It is **not** in Git
+(`PEDALS/*` is ignored); it is created/maintained on the Pi.
+
+Example (four effect slots, slot 2 active, all volumes at 50%):
+
+```json
+{"selected":2,"choices":[[1,0.5],[2,0.5],[3,0.5],[4,0.5]]}
+```
+
+Fields:
+
+| Field | Meaning |
+|-------|---------|
+| `selected` | The slot the foot controller last switched in: an integer `1..=255`, or `null` when none is selected.  It must be one of the slot numbers listed in `choices`. |
+| `choices` | One `[slot, volume]` pair per effect slot, in the order the cards are shown on screen.  `slot` is an integer `1..=255`, unique within the file; `volume` is a number from `0.0` (silent) to `1.0` (full), e.g. `0.5` = 50%. |
+
+You can edit the file by hand while the GUI is stopped:
+
+1. Stop the GUI: `systemctl --user stop 120pedal-gui`
+2. Edit `PEDALS/.state` (keep it as a single line of JSON, or pretty-print it, as long as it is valid JSON)
+3. Start the GUI: `systemctl --user start 120pedal-gui`
+
+The GUI checks the file when it starts.  If it is missing, is not valid JSON, or
+violates the rules above (empty `choices`, duplicate or zero slots, a volume outside
+`0.0..=1.0`, or a `selected` slot that is not in `choices`), the GUI **exits immediately**
+with `Cannot start 120Pedal` and the reason written full-screen (and on stderr/systemd
+log), for example:
+
+```
+Cannot start 120Pedal
+State file /home/puppy/120Pedal/PEDALS/.state is not valid:
+  - choices[1]: slot 1 appears more than once
+  - choices[1]: volume for slot 1 must be between 0.0 and 1.0 (got 2)
+  - `selected` is 7 but there is no such slot in `choices` (slots: 1, 2)
+```
+
+Fix the file and restart the GUI.
+
+Who writes the file:
+
+- **GUI (`qzn3t-gui`)** — reads it at start-up; writes it when you move a volume
+  control (on release) and remembers the active slot.
+- **`jack_midi`** — when the foot controller selects a different effect it rewrites
+  the file with the new `selected` value, keeping the existing `choices` (volumes)
+  from the file.  If it has to create the file it uses one entry per slot from
+  `midi_driver/examples/pedal.cfg` (currently slots 1–4, volume `0.5`).
+- **You** — by hand, as described above.
+
+Note: the GUI only shows the slots listed in `choices`.  If the file has fewer entries
+than there are pedals, fewer volume controls appear; add the missing `[slot, 0.5]` pairs
+to get them back.  A fresh template with the four standard slots is in
+`examples/PedalState.json`.
+
 ## Troubleshooting
 - Ensure Jack is running before starting mod-host
 - Verify your audio interface is properly detected
 - Check MIDI device permissions
 - Using SSH log into the Pi and `tail /tmp/gui.log` (**TODO: Integrate with systemd logging**)
+- "Cannot start 120Pedal" on screen: the message says what is wrong with
+  `PEDALS/.state` — see [Pedal State File](#pedal-state-file-pedalsstate)
 
 ## Non-LV2 Effects
 

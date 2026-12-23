@@ -1,0 +1,778 @@
+//! The effect strip: one card per effect, arranged horizontally.
+//!
+//! Each card has:
+//! - a header with the slot number ("1") and name (from the pedal state,
+//!   or "Effect N" until names arrive in Phase 3) and an ACTIVE badge
+//!   when the effect is selected by the foot controller;
+//! - a large vertical fader: touch-drag sets the volume directly, with
+//!   a chunky thumb and a live value read-out (127-step MIDI scale, as
+//!   a percentage).  There are no step buttons; the fader is the only
+//!   volume control.
+//!
+//! OSC updates are sent live while dragging, but rate limited to one
+//! message per `OSC_INTERVAL`; the `.state` file is written when the
+//! finger is lifted.
+
+use crate::input::PointerEvent;
+use crate::rect::{Align, Canvas, RectF, VAlign};
+use crate::send_osc::OscSender;
+use crate::theme::{self, *};
+use crate::widget::Widget;
+use notify::{Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use pedal_state::{PedalState, read_state, write_state};
+use simple::event::MouseEventType;
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
+/// Minimum interval between OSC volume messages while dragging
+pub const OSC_INTERVAL: Duration = Duration::from_millis(30);
+/// MIDI volume steps (0..=127)
+pub const VOLUME_STEPS: f32 = 127.0;
+/// Height of the card header (at scale 1.0), in reference pixels
+pub const HEADER_H: f32 = 44.0;
+/// Height of the value read-out row between header and fader
+pub const VALUE_ROW_H: f32 = 32.0;
+
+/// Volume as a percentage string, e.g. "50%"
+pub fn format_percent(value: f32) -> String {
+    format!("{:.0}%", (value.clamp(0.0, 1.0) * 100.0).round())
+}
+
+/// The name to show for an effect slot.  Names are not yet part of the
+/// pedal state (Phase 3); fall back to "Effect N".
+pub fn effect_name(slot: u8, _name: Option<&str>) -> String {
+    format!("Effect {slot}")
+}
+
+/// MIDI volume value for a 0..1 slider value
+#[allow(dead_code)] // kept for the Phase 3 value display / settings
+pub fn midi_value(value: f32) -> u8 {
+    (value.clamp(0.0, 1.0) * VOLUME_STEPS).round() as u8
+}
+
+/// Shared channel state for one effect: value, OSC and throttling
+#[derive(Debug)]
+pub struct EffectChannel {
+    pub idx: u8,
+    pub value: RefCell<f32>,
+    osc: Arc<OscSender>,
+    /// Last time an OSC message was sent (for throttling)
+    last_osc: RefCell<Option<Instant>>,
+    /// Last value sent over OSC
+    sent: RefCell<f32>,
+    /// `value` changed since the last `take_dirty`
+    dirty: RefCell<bool>,
+}
+
+impl EffectChannel {
+    pub fn new(osc: Arc<OscSender>, initial_value: f32, idx: u8) -> Self {
+        // Initialise the mixer setting
+        let msg = format!("/v/{idx}");
+        if let Err(err) = osc.send(&msg, initial_value) {
+            eprintln!(
+                "Error qzn3t_gui: Sending OSC initialising EffectMixer: {msg}  Value: {initial_value}  err: {err}"
+            );
+        }
+        Self {
+            idx,
+            value: RefCell::new(initial_value.clamp(0.0, 1.0)),
+            osc,
+            last_osc: RefCell::new(None),
+            sent: RefCell::new(initial_value),
+            dirty: RefCell::new(false),
+        }
+    }
+
+    /// Send `value` to the mixer if it changed, at most once per
+    /// `OSC_INTERVAL`.  `force` bypasses the rate limit (button steps
+    /// and the end of a drag).
+    pub fn send_osc(&self, value: f32, force: bool) {
+        let value = value.clamp(0.0, 1.0);
+        if (*self.sent.borrow() - value).abs() < f32::EPSILON {
+            return;
+        }
+        let now = Instant::now();
+        if !force
+            && let Some(last) = *self.last_osc.borrow()
+            && now.duration_since(last) < OSC_INTERVAL
+        {
+            return;
+        }
+        let msg = format!("/v/{}", self.idx);
+        if let Err(err) = self.osc.send(&msg, value) {
+            eprintln!("Error gui: OSC send failed: msg: {msg} value: {value}.  Error: {err}");
+        }
+        *self.last_osc.borrow_mut() = Some(now);
+        *self.sent.borrow_mut() = value;
+    }
+
+    /// Set the value and send it live (throttled)
+    pub fn set_value_live(&self, value: f32) {
+        let value = value.clamp(0.0, 1.0);
+        *self.value.borrow_mut() = value;
+        *self.dirty.borrow_mut() = true;
+        self.send_osc(value, false);
+    }
+
+    /// Set the value and send it immediately (bypassing the throttle)
+    #[allow(dead_code)]
+    pub fn set_value(&self, value: f32) {
+        let value = value.clamp(0.0, 1.0);
+        *self.value.borrow_mut() = value;
+        *self.dirty.borrow_mut() = true;
+        self.send_osc(value, true);
+    }
+
+    pub fn value(&self) -> f32 {
+        *self.value.borrow()
+    }
+
+    /// Flush a pending (throttled) OSC message; call at the end of a drag
+    pub fn flush_osc(&self) {
+        let value = self.value();
+        self.send_osc(value, true);
+    }
+
+    /// True if the value changed since the last call (for state writes)
+    pub fn take_dirty(&self) -> bool {
+        let d = *self.dirty.borrow();
+        *self.dirty.borrow_mut() = false;
+        d
+    }
+}
+
+/// The interactive part of a card
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardPart {
+    /// The fader track / thumb (drag)
+    Fader,
+}
+
+/// One effect card (header, value read-out, fader) with its own state
+pub struct EffectCard {
+    bounds: RectF,
+    channel: Rc<EffectChannel>,
+    name: String,
+    selected: Rc<RefCell<bool>>,
+    fader: RectF,
+    /// Touch capture is active and the finger is on the fader
+    dragging: bool,
+}
+
+impl EffectCard {
+    /// Build a card in `bounds`.  `theme` is used to size the header and
+    /// button row.
+    pub fn new(
+        bounds: RectF,
+        theme: &Theme,
+        _idx: u8,
+        name: String,
+        channel: Rc<EffectChannel>,
+    ) -> Self {
+        let pad = theme.gap();
+        let (header, rest) = bounds
+            .inset_xy(pad * 0.75, pad * 0.5)
+            .split_top(theme.px(HEADER_H));
+        // Value read-out row between the header and the fader; the
+        // fader fills everything below it (there are no step buttons).
+        let (_, fader_area) = rest.split_top(theme.px(VALUE_ROW_H));
+        let fader_w = (fader_area.w * 0.34).max(theme.px(48.0));
+        let fader = RectF::new(
+            fader_area.center_x() - fader_w / 2.0,
+            fader_area.y + pad * 0.5,
+            fader_w,
+            (fader_area.h - pad).max(0.0),
+        );
+        let _ = header; // the header is derived from `bounds` when painting
+        Self {
+            bounds,
+            channel,
+            name,
+            selected: Rc::new(RefCell::new(false)),
+            fader,
+            dragging: false,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn channel(&self) -> &Rc<EffectChannel> {
+        &self.channel
+    }
+    #[cfg(test)]
+    pub fn fader_rect(&self) -> RectF {
+        self.fader
+    }
+    pub fn select(&self, selected: bool) {
+        *self.selected.borrow_mut() = selected;
+    }
+    pub fn is_selected(&self) -> bool {
+        *self.selected.borrow()
+    }
+
+    fn header(&self, theme: &Theme) -> RectF {
+        let pad = theme.gap() * 0.75;
+        let (header, _) = self
+            .bounds
+            .inset_xy(pad, theme.gap() * 0.5)
+            .split_top(theme.px(HEADER_H));
+        header
+    }
+
+    /// Value (0..1) for a pointer y inside the fader track
+    pub fn value_at(&self, y: f32) -> f32 {
+        (1.0 - (y - self.fader.y) / self.fader.h).clamp(0.0, 1.0)
+    }
+
+    /// The y position of the thumb for a value
+    #[allow(dead_code)]
+    pub fn thumb_y(&self, value: f32) -> f32 {
+        self.fader.y + self.fader.h * (1.0 - value.clamp(0.0, 1.0))
+    }
+
+    /// The card's interactive part under (x, y): the fader track column
+    /// plus a little padding.  Nothing else on the card is interactive.
+    pub fn part_at(&self, x: f32, y: f32) -> Option<CardPart> {
+        if self.fader.expand(8.0).contains(x, y) {
+            Some(CardPart::Fader)
+        } else {
+            None
+        }
+    }
+}
+
+impl Widget for EffectCard {
+    fn bounds(&self) -> RectF {
+        self.bounds
+    }
+
+    fn on_pointer(&mut self, event: PointerEvent) {
+        match event.kind {
+            MouseEventType::Down => {
+                if self.part_at(event.x, event.y).is_some() {
+                    self.dragging = true;
+                    let v = self.value_at(event.y);
+                    self.channel.set_value_live(v);
+                }
+            }
+            MouseEventType::Move => {
+                if self.dragging {
+                    // Keep dragging even if the finger moves off the
+                    // track sideways: the value follows the finger's y.
+                    let v = self.value_at(event.y);
+                    self.channel.set_value_live(v);
+                }
+            }
+            MouseEventType::Up => {
+                if self.dragging {
+                    // A release inside the fader counts (a tap jumps to
+                    // that value); a release outside just ends the drag
+                    if self.part_at(event.x, event.y).is_some() {
+                        let v = self.value_at(event.y);
+                        self.channel.set_value_live(v);
+                    }
+                    self.dragging = false;
+                    self.channel.flush_osc();
+                }
+            }
+        }
+    }
+
+    fn paint(&mut self, canvas: &mut Canvas) {
+        let theme = &canvas.theme();
+        let b = self.bounds;
+        let selected = self.is_selected();
+        let radius = theme.radius();
+
+        // Card
+        canvas.fill_rounded(b, radius, if selected { PANEL } else { BAR_BG });
+        if selected {
+            canvas.stroke_rounded(b, radius, ACCENT);
+            canvas.stroke_rounded(b.inset(1.0), (radius - 1.0).max(0.0), ACCENT);
+        }
+
+        // ---- Header: slot number, name, ACTIVE badge ----
+        let header = self.header(theme);
+        let (num_rect, rest) = header.split_left(theme.px(26.0));
+        canvas.text(
+            &self.channel.idx.to_string(),
+            num_rect,
+            FONT_SANS_BOLD,
+            theme.font_heading(),
+            if selected { ACCENT } else { TEXT_DIM },
+            Align::Left,
+            VAlign::Middle,
+        );
+        let rest = rest.inset_xy(theme.px(2.0), 0.0);
+        if selected {
+            let badge_w = theme.px(54.0);
+            let (name_rect, badge_rect) = rest.split_right(badge_w);
+            let badge = RectF::new(
+                badge_rect.x,
+                badge_rect.center_y() - theme.px(9.0),
+                badge_w,
+                theme.px(18.0),
+            );
+            canvas.fill_rounded(badge, theme.px(4.0), ACCENT);
+            canvas.text(
+                "ACTIVE",
+                badge,
+                FONT_SANS_BOLD,
+                theme.px(11.0),
+                TEXT_ON_ACCENT,
+                Align::Center,
+                VAlign::Middle,
+            );
+            canvas.text(
+                &self.name,
+                name_rect,
+                FONT_SANS_BOLD,
+                theme.font_small(),
+                TEXT,
+                Align::Left,
+                VAlign::Middle,
+            );
+        } else {
+            canvas.text(
+                &self.name,
+                rest,
+                FONT_SANS_BOLD,
+                theme.font_small(),
+                TEXT_DIM,
+                Align::Left,
+                VAlign::Middle,
+            );
+        }
+
+        // ---- Fader ----
+        let col = self.fader;
+        let track_w = (col.w * 0.52).clamp(theme.px(26.0), theme.px(40.0));
+        let track = RectF::new(col.center_x() - track_w / 2.0, col.y, track_w, col.h);
+        canvas.fill_rounded(track, track_w / 2.0, RECESSED);
+
+        let v = self.channel.value().clamp(0.0, 1.0);
+        let thumb_y = col.y + col.h * (1.0 - v);
+        // Filled part
+        let fill = RectF::new(track.x, thumb_y, track.w, track.bottom() - thumb_y);
+        if fill.h > 0.0 {
+            canvas.fill_rounded(
+                fill,
+                track_w / 2.0,
+                theme::blend(RECESSED, ACCENT, if selected { 0.65 } else { 0.38 }),
+            );
+        }
+        // Thumb: chunky rounded bar across the track
+        let thumb_h = theme.px(22.0) * if selected || self.dragging { 1.2 } else { 1.0 };
+        let thumb_w = track.w + theme.px(22.0);
+        let thumb_rect = RectF::new(
+            track.center_x() - thumb_w / 2.0,
+            thumb_y - thumb_h / 2.0,
+            thumb_w,
+            thumb_h,
+        );
+        canvas.fill_rounded(
+            thumb_rect,
+            thumb_h / 2.0,
+            if self.dragging {
+                WHITE
+            } else if selected {
+                ACCENT
+            } else {
+                [0x5a, 0x64, 0x76, 0xff]
+            },
+        );
+
+        // Scale: ticks on both sides of the track (major at 0/50/100,
+        // minor at 25/75).  The numeric scale is the percentage above.
+        let thumb_half = thumb_w / 2.0;
+        let tick_gap = thumb_half + theme.px(3.0);
+        for (f, len) in [(0.0, 9.0), (0.25, 5.0), (0.5, 9.0), (0.75, 5.0), (1.0, 9.0)] {
+            let y = col.y + col.h * (1.0 - f);
+            canvas.fill(
+                RectF::new(track.right() + tick_gap, y, theme.px(len), 1.0),
+                BORDER,
+            );
+            canvas.fill(
+                RectF::new(track.x - tick_gap - theme.px(len), y, theme.px(len), 1.0),
+                BORDER,
+            );
+        }
+
+        // Value read-out: large percentage in its own row under the
+        // header, followed by a thin level bar (0..100%)
+        let val_text = format_percent(v);
+        let header = self.header(theme);
+        let val_row = RectF::new(
+            header.x,
+            header.bottom() + theme.px(2.0),
+            header.w,
+            theme.px(VALUE_ROW_H - 2.0),
+        );
+        let (val_rect, bar_row) = val_row.split_bottom(val_row.h * 0.28);
+        canvas.text(
+            &val_text,
+            RectF::new(
+                val_rect.x,
+                val_rect.y - theme.px(2.0),
+                val_rect.w,
+                val_rect.h + theme.px(2.0),
+            ),
+            FONT_SANS_BOLD,
+            theme.px(22.0),
+            if selected { TEXT } else { TEXT_DIM },
+            Align::Center,
+            VAlign::Middle,
+        );
+        let bar = RectF::new(
+            bar_row.x + theme.px(4.0),
+            bar_row.y,
+            bar_row.w - theme.px(8.0),
+            theme.px(4.0),
+        );
+        canvas.fill_rounded(bar, theme.px(2.0), RECESSED);
+        if v > 0.0 {
+            let filled = RectF::new(bar.x, bar.y, bar.w * v, bar.h);
+            canvas.fill_rounded(
+                filled,
+                theme.px(2.0),
+                if selected {
+                    ACCENT
+                } else {
+                    theme::blend(RECESSED, ACCENT, 0.5)
+                },
+            );
+        }
+    }
+}
+
+/// Polls `.state` for the selected effect and writes back volume changes.
+/// (Kept from the original design: `jack_midi` writes `selected` when
+/// the foot controller changes effect.)
+pub fn monitor_pedal_state(
+    tx: Sender<PedalState>,
+    pedal_state: PedalState,
+    pedals_dir: PathBuf,
+) -> std::thread::JoinHandle<()> {
+    let mut stored_state = pedal_state;
+    std::thread::spawn(move || {
+        let path = pedals_dir.as_path();
+        let (watcher_tx, watcher_rx) = channel();
+
+        let mut watcher: RecommendedWatcher = match Watcher::new(
+            watcher_tx,
+            Config::default().with_poll_interval(Duration::from_millis(100)),
+        ) {
+            Ok(w) => w,
+            Err(e) => {
+                eprintln!("Error qzn3t_gui: Failed to create file watcher: {e}");
+                return;
+            }
+        };
+
+        if let Err(e) = watcher.watch(path, RecursiveMode::NonRecursive) {
+            eprintln!("Error qzn3t_gui: Failed to watch {}: {e}", path.display());
+            return;
+        }
+
+        eprintln!(
+            "DBG qzn3t_gui: Monitoring pedal state at: {}",
+            path.display()
+        );
+        for event in watcher_rx.into_iter().flatten() {
+            if let EventKind::Modify(modify_kind) = event.kind {
+                let new_state = match read_state(path) {
+                    Ok(Some(state)) => state,
+                    Ok(None) => {
+                        eprintln!("Error qzn3t_gui: Failed to read pedal state in file monitor");
+                        continue;
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "DBG qzn3t_gui: State file event: {modify_kind:?}. Read error:  state: {}",
+                            e
+                        );
+                        continue;
+                    }
+                };
+                let last_selected: Option<u8> = stored_state.selected;
+                let new_selected: Option<u8> = new_state.selected;
+                if last_selected != new_selected {
+                    stored_state = new_state;
+                    let _ = tx.send(stored_state.clone());
+                }
+            }
+        }
+        println!("Finished monitoring pedal state at: {}", path.display());
+    })
+}
+
+/// The strip of effect cards: owns the cards and the pedal state.
+pub struct EffectStrip {
+    bounds: RectF,
+    pedal_state: PedalState,
+    /// Where the state file is written
+    pedals_dir: PathBuf,
+    cards: Vec<EffectCard>,
+    state_rx: Receiver<PedalState>,
+    /// State changed since the last write to disk (volume moved)
+    state_dirty: bool,
+    initialised: bool,
+}
+
+impl EffectStrip {
+    pub fn new(
+        bounds: RectF,
+        pedal_state: PedalState,
+        cards: Vec<EffectCard>,
+        pedals_dir: PathBuf,
+    ) -> Self {
+        let (state_tx, state_rx) = channel();
+        let _jh = monitor_pedal_state(state_tx, pedal_state.clone(), pedals_dir.clone());
+        Self {
+            bounds,
+            pedal_state,
+            pedals_dir,
+            cards,
+            state_rx,
+            state_dirty: false,
+            initialised: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn cards(&self) -> &[EffectCard] {
+        &self.cards
+    }
+
+    fn sync_selection(&mut self, selected: Option<u8>) -> bool {
+        let mut changed = false;
+        for c in self.cards.iter() {
+            let new_sel = selected == Some(c.channel.idx);
+            if c.is_selected() != new_sel {
+                c.select(new_sel);
+                changed = true;
+            }
+        }
+        self.pedal_state.selected = selected;
+        changed
+    }
+
+    /// Poll without a canvas (tests)
+    #[cfg(test)]
+    pub(crate) fn poll_for_test(&mut self) -> bool {
+        self.poll()
+    }
+
+    /// Check the state channel and the cards for changes.  Volume is
+    /// written to `.state` when the user lifts the finger (i.e. when no
+    /// card is dragging).
+    fn poll(&mut self) -> bool {
+        let mut dirty = false;
+        if !self.initialised {
+            self.initialised = true;
+            dirty |= self.sync_selection(self.pedal_state.selected);
+        }
+        if let Ok(r_state) = self.state_rx.try_recv() {
+            dirty |= self.sync_selection(r_state.selected);
+        }
+        // Volumes: mirror card values into the state and note changes
+        let mut volume_dirty = false;
+        for c in self.cards.iter() {
+            let idx = c.channel.idx;
+            let value = c.channel.value();
+            if let Some(choice) = self.pedal_state.choices.iter_mut().find(|x| x.0 == idx)
+                && (choice.1 - value).abs() > 1e-8
+            {
+                choice.1 = value;
+                volume_dirty = true;
+            }
+            // Consume the card's dirty flag so the strip knows something
+            // moved, but only *write* once no card is dragging.
+            if c.channel.take_dirty() {
+                dirty = true;
+                self.state_dirty = true;
+            }
+        }
+        let dragging = self.cards.iter().any(|c| c.dragging);
+        if (volume_dirty || self.state_dirty) && !dragging {
+            self.state_dirty = false;
+            dirty = true;
+            if let Err(err) = write_state(&self.pedal_state, &self.pedals_dir) {
+                eprintln!("Error gui:  Cannot write state: {err}");
+            }
+        }
+        dirty
+    }
+}
+
+impl Widget for EffectStrip {
+    fn bounds(&self) -> RectF {
+        self.bounds
+    }
+
+    fn on_pointer(&mut self, event: PointerEvent) {
+        // Route to the card that has a drag in progress, else the card
+        // under the pointer.
+        let target = self.cards.iter().position(|c| c.dragging).or_else(|| {
+            self.cards
+                .iter()
+                .position(|c| c.part_at(event.x, event.y).is_some())
+        });
+        if let Some(i) = target {
+            self.cards[i].on_pointer(event);
+        }
+    }
+
+    fn update(&mut self, _canvas: &mut Canvas) -> bool {
+        self.poll()
+    }
+
+    fn paint(&mut self, canvas: &mut Canvas) {
+        canvas.fill(self.bounds, BG);
+        for c in self.cards.iter_mut() {
+            c.paint(canvas);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::UdpSocket;
+
+    fn temp_osc() -> (Arc<OscSender>, UdpSocket, u16) {
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let port = rx.local_addr().unwrap().port();
+        let osc = Arc::new(OscSender::new("127.0.0.1:0", &format!("127.0.0.1:{port}")).unwrap());
+        (osc, rx, port)
+    }
+
+    #[test]
+    fn format_percent_rounds() {
+        assert_eq!(format_percent(0.0), "0%");
+        assert_eq!(format_percent(0.5), "50%");
+        assert_eq!(format_percent(0.407), "41%");
+        assert_eq!(format_percent(1.0), "100%");
+        assert_eq!(format_percent(1.5), "100%");
+    }
+
+    #[test]
+    fn midi_value_scales() {
+        assert_eq!(midi_value(0.0), 0);
+        assert_eq!(midi_value(0.5), 64);
+        assert_eq!(midi_value(1.0), 127);
+    }
+
+    #[test]
+    fn effect_channel_set_value_clamps_and_sends() {
+        let (osc, rx, _) = temp_osc();
+        let ch = EffectChannel::new(osc, 0.5, 3);
+        // Initial value was sent at construction
+        let mut buf = [0u8; 64];
+        assert!(rx.recv_from(&mut buf).is_ok());
+
+        ch.set_value(0.75);
+        assert!((ch.value() - 0.75).abs() < 1e-6);
+        let (n, _) = rx.recv_from(&mut buf).unwrap();
+        assert!(n > 0);
+        // Values clamp to 0..1
+        ch.set_value(-1.0);
+        assert_eq!(ch.value(), 0.0);
+        assert!(rx.recv_from(&mut buf).is_ok());
+        ch.set_value(2.0);
+        assert_eq!(ch.value(), 1.0);
+        assert!(rx.recv_from(&mut buf).is_ok());
+        // Setting the same value again sends nothing
+        ch.set_value(1.0);
+        assert!(rx.recv_from(&mut buf).is_err());
+    }
+
+    #[test]
+    fn live_osc_is_throttled_and_flushed() {
+        let (osc, rx, _) = temp_osc();
+        let ch = EffectChannel::new(osc, 0.5, 1);
+        let mut buf = [0u8; 64];
+        assert!(rx.recv_from(&mut buf).is_ok()); // initial
+        // Rapid live updates: only the first goes out (rate limit)
+        ch.set_value_live(0.6);
+        ch.set_value_live(0.7);
+        ch.set_value_live(0.8);
+        let mut count = 0;
+        while rx.recv_from(&mut buf).is_ok() {
+            count += 1;
+        }
+        assert_eq!(count, 1, "expected exactly one throttled message");
+        // Flushing at the end of the drag sends the latest value
+        ch.flush_osc();
+        let mut count = 0;
+        while rx.recv_from(&mut buf).is_ok() {
+            count += 1;
+        }
+        assert_eq!(count, 1);
+        // A value identical to what was last sent is not re-sent
+        ch.flush_osc();
+        assert!(rx.recv_from(&mut buf).is_err());
+    }
+
+    #[test]
+    fn card_layout_and_fader_pointer() {
+        let (osc, _rx, _) = temp_osc();
+        let theme = Theme::new(1280, 640);
+        let bounds = RectF::new(0.0, 200.0, 300.0, 440.0);
+        let ch = Rc::new(EffectChannel::new(osc, 0.5, 1));
+        let mut card = EffectCard::new(bounds, &theme, 1, "Effect 1".into(), ch.clone());
+        assert!(bounds.contains_rect(&card.fader));
+        // The fader reaches close to the bottom of the card (no button row)
+        let card_inner = bounds.inset_xy(theme.gap() * 0.75, theme.gap() * 0.5);
+        assert!(card.fader.bottom() > card_inner.bottom() - theme.gap() * 3.0);
+        // Only the fader column is interactive; the header is not
+        let header = card.header(&theme);
+        assert_eq!(card.part_at(header.center_x(), header.center_y()), None);
+        assert_eq!(
+            card.part_at(card.fader.center_x(), card.fader.center_y()),
+            Some(CardPart::Fader)
+        );
+        // Fader press: value follows y
+        let col = card.fader;
+        let down = |x, y| PointerEvent {
+            kind: MouseEventType::Down,
+            x,
+            y,
+        };
+        let mv = |x, y| PointerEvent {
+            kind: MouseEventType::Move,
+            x,
+            y,
+        };
+        let up = |x, y| PointerEvent {
+            kind: MouseEventType::Up,
+            x,
+            y,
+        };
+        card.on_pointer(down(col.center_x(), col.y + 1.0));
+        assert!(ch.value() > 0.98, "value {}", ch.value());
+        card.on_pointer(mv(col.center_x(), col.center_y()));
+        assert!((ch.value() - 0.5).abs() < 0.02, "value {}", ch.value());
+        card.on_pointer(up(col.center_x(), col.center_y()));
+        assert!(!card.dragging);
+        assert!((ch.value() - 0.5).abs() < 0.02, "value {}", ch.value());
+        // A drag released outside the fader keeps the last value and
+        // does not jump
+        card.on_pointer(down(col.center_x(), col.y + col.h * 0.25));
+        assert!(ch.value() > 0.7, "value {}", ch.value());
+        card.on_pointer(mv(bounds.x - 30.0, col.y + col.h * 0.25));
+        card.on_pointer(up(bounds.x - 30.0, bounds.y + bounds.h + 30.0));
+        assert!(!card.dragging);
+        assert!(ch.value() > 0.7, "value {}", ch.value());
+        // A press outside the fader column does nothing
+        card.on_pointer(down(bounds.x + 5.0, col.center_y()));
+        assert!(!card.dragging);
+        // Name fallback
+        assert_eq!(effect_name(2, None), "Effect 2");
+    }
+}

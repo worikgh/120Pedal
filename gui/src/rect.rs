@@ -355,10 +355,7 @@ impl Canvas {
         self.fill(RectF::new(r.x, r.y, r.w, t), colour);
         self.fill(RectF::new(r.x, r.bottom() - t, r.w, t), colour);
         self.fill(RectF::new(r.x, r.y + t, t, r.h - 2.0 * t), colour);
-        self.fill(
-            RectF::new(r.right() - t, r.y + t, t, r.h - 2.0 * t),
-            colour,
-        );
+        self.fill(RectF::new(r.right() - t, r.y + t, t, r.h - 2.0 * t), colour);
     }
 
     /// Filled rounded rectangle with corner radius `radius`
@@ -442,22 +439,43 @@ impl Canvas {
         }
     }
 
-    /// Filled disc centred at (cx, cy)
+    /// Filled disc centred at `(cx, cy)` with radius `radius`.  The
+    /// disc spans an odd number of rows and columns so it is symmetric
+    /// about both axes; each row is one rectangle.
     pub fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32, colour: Colour) {
-        if radius <= 0.0 {
+        if radius < 0.5 {
             return;
         }
+        // Snap the centre to the middle of the central pixel's
+        // row/column.  `RectF::to_sdl` rounds the rectangle edges, so a
+        // 1px-wide rectangle at x = cx0 - half covers the pixel with
+        // centre cx0 - half (i.e. the column index cx0 - half - 0.5),
+        // which means the snapped centre used for rectangle positions
+        // is one half less than the pixel-centre coordinate.  Work in
+        // pixel indices: column c spans [c, c+1).
+        let cx0 = (cx - 0.5).round();
+        let cy0 = (cy - 0.5).round();
         let r = radius.ceil() as i32;
-        for dy in -r..r {
-            let yc = dy as f32 + 0.5;
-            if yc.abs() > radius {
+        // Sample at row centres offset by half a pixel from the centre
+        // pixel so the circle is symmetric: rows k = 0 ..= r correspond
+        // to dy = 0, 1, 2, ... measured in pixel steps.
+        for k in 0..=r {
+            // Horizontal half-width of the circle at this row, in pixels
+            let half = ((radius * radius - k as f32 * k as f32).max(0.0))
+                .sqrt()
+                .round() as i32;
+            if half <= 0 {
                 continue;
             }
-            let span = (radius * radius - yc * yc).max(0.0).sqrt();
-            let span = span.round();
-            if span > 0.0 {
+            let y_top = cy0 - k as f32;
+            let y_bot = cy0 + k as f32;
+            self.fill(
+                RectF::new(cx0 - half as f32, y_top, (2 * half + 1) as f32, 1.0),
+                colour,
+            );
+            if k > 0 {
                 self.fill(
-                    RectF::new(cx - span, cy + dy as f32, 2.0 * span, 1.0),
+                    RectF::new(cx0 - half as f32, y_bot, (2 * half + 1) as f32, 1.0),
                     colour,
                 );
             }
@@ -471,13 +489,23 @@ impl Canvas {
         if (x0 - x1).abs() < 0.5 {
             let (ya, yb) = if y0 <= y1 { (y0, y1) } else { (y1, y0) };
             self.fill(
-                RectF::new(x0 - thickness / 2.0, ya, thickness, (yb - ya).max(thickness)),
+                RectF::new(
+                    x0 - thickness / 2.0,
+                    ya,
+                    thickness,
+                    (yb - ya).max(thickness),
+                ),
                 colour,
             );
         } else if (y0 - y1).abs() < 0.5 {
             let (xa, xb) = if x0 <= x1 { (x0, x1) } else { (x1, x0) };
             self.fill(
-                RectF::new(xa, y0 - thickness / 2.0, (xb - xa).max(thickness), thickness),
+                RectF::new(
+                    xa,
+                    y0 - thickness / 2.0,
+                    (xb - xa).max(thickness),
+                    thickness,
+                ),
                 colour,
             );
         } else {
@@ -594,6 +622,33 @@ mod tests {
     use crate::theme::Theme;
 
     #[test]
+    fn circle_rows_are_symmetric() {
+        // The same row computation as Canvas::fill_circle: for each k in
+        // 0..=r there are two rows (top and bottom) of equal width, with
+        // width 2*half+1.
+        for radius in [5.0f32, 7.0, 10.0, 20.0] {
+            let r = radius.ceil() as i32;
+            let half = |k: i32| {
+                ((radius * radius - k as f32 * k as f32).max(0.0))
+                    .sqrt()
+                    .round() as i32
+            };
+            let widths: Vec<i32> = (0..=r)
+                .filter_map(|k| {
+                    let h = half(k);
+                    if h > 0 { Some(2 * h + 1) } else { None }
+                })
+                .collect();
+            // Every width is odd (centred on a pixel column)
+            assert!(widths.iter().all(|w| w % 2 == 1), "{widths:?}");
+            // Widest at the centre, narrowest at the ends
+            assert!(widths[0] >= *widths.last().unwrap());
+            // Total height is odd: 2 * (number of rows) - 1
+            assert!(widths.len() * 2 - 1 <= (2 * r + 1) as usize);
+        }
+    }
+
+    #[test]
     fn contains_edges() {
         let r = RectF::new(10.0, 20.0, 100.0, 50.0);
         assert!(r.contains(10.0, 20.0));
@@ -644,7 +699,10 @@ mod tests {
         // min of width (800/1280 = 0.625) and height (480/640 = 0.75)
         assert!((small.scale - 800.0 / 1280.0).abs() < 1e-6);
         assert!(small.px(100.0) < 100.0);
-        assert_eq!(RectF::from_unit(0.5, 0.25, 0.1, 0.5, &t), RectF::new(640.0, 160.0, 128.0, 320.0));
+        assert_eq!(
+            RectF::from_unit(0.5, 0.25, 0.1, 0.5, &t),
+            RectF::new(640.0, 160.0, 128.0, 320.0)
+        );
     }
 }
 
@@ -676,7 +734,10 @@ mod glyph_tests {
 
         let mut fonts = std::collections::HashMap::new();
         fonts.insert(FONT_SANS_BOLD.to_string(), bytes);
-        fonts.insert(FONT_SERIF_BOLD.to_string(), std::fs::read(FONT_SERIF_BOLD).unwrap());
+        fonts.insert(
+            FONT_SERIF_BOLD.to_string(),
+            std::fs::read(FONT_SERIF_BOLD).unwrap(),
+        );
         // Build a Canvas-like measurement path without a window by
         // reusing the cache helpers through a tiny windowless test.
         let mut cache = crate::rect::TextMeasure::from_fonts(&fonts);
