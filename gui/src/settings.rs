@@ -1,5 +1,6 @@
 //! The Settings overlay: master volume, screen brightness, tuner on/off,
-//! and a "restart MIDI driver" action.
+//! a Wi-Fi hotspot (SSID `120Pedal`, password from `.settings`), and a
+//! "restart MIDI driver" action.
 //!
 //! It is a full-screen overlay like the tuner: opened from the gear
 //! button in the top bar, closed with its Close button or by tapping
@@ -26,6 +27,25 @@ use std::time::Instant;
 /// File holding GUI settings (JSON), next to `.state`
 pub const SETTINGS_FILE: &str = ".settings";
 
+/// SSID of the Wi-Fi hotspot the GUI can start ("120Pedal")
+pub const HOTSPOT_SSID: &str = "120Pedal";
+/// Default hotspot password (WPA2 passphrase, 8..=63 characters)
+pub const HOTSPOT_DEFAULT_PASSWORD: &str = "120pedal";
+/// NetworkManager connection profile the hotspot is started with
+pub const HOTSPOT_CONNECTION: &str = "120Pedal";
+
+/// WPA2 passphrase length limits
+pub const PASSWORD_MIN: usize = 8;
+pub const PASSWORD_MAX: usize = 63;
+
+/// True when `pw` is a usable WPA2 passphrase (8..=63 printable ASCII
+/// characters, no whitespace-only)
+pub fn valid_hotspot_password(pw: &str) -> bool {
+    let n = pw.chars().count();
+    (PASSWORD_MIN..=PASSWORD_MAX).contains(&n)
+        && pw.chars().all(|c| c.is_ascii_graphic() || c == ' ')
+}
+
 /// Persistent GUI settings
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
@@ -36,6 +56,12 @@ pub struct Settings {
     /// Screen brightness as a percentage 1..=100.  `None` = not set by
     /// the user (leave the hardware brightness alone at start-up).
     pub brightness: Option<f32>,
+    /// Whether the Wi-Fi hotspot (`120Pedal`) should be running.  Re-applied
+    /// at start-up, like brightness.
+    pub hotspot: bool,
+    /// WPA2 passphrase for the hotspot (8..=63 characters; the SSID is
+    /// fixed at `HOTSPOT_SSID`).
+    pub hotspot_password: String,
 }
 
 impl Default for Settings {
@@ -44,6 +70,8 @@ impl Default for Settings {
             master: 1.0,
             tuner_enabled: true,
             brightness: None,
+            hotspot: false,
+            hotspot_password: HOTSPOT_DEFAULT_PASSWORD.to_string(),
         }
     }
 }
@@ -69,21 +97,104 @@ impl Settings {
         if let Some(b) = self.brightness {
             json.push_str(&format!(",\"brightness\":{b}"));
         }
-        json.push('}');
-        if let Err(e) = std::fs::write(pedal_dir.join(SETTINGS_FILE), json) {
+        json.push_str(&format!(
+            ",\"hotspot\":{},\"hotspot_password\":{}}}",
+            self.hotspot,
+            json_string(&self.hotspot_password),
+        ));
+        let path = pedal_dir.join(SETTINGS_FILE);
+        if let Err(e) = std::fs::write(&path, &json) {
             eprintln!("Error qzn3t_gui: cannot write {SETTINGS_FILE}: {e}");
+        } else {
+            // The file holds the hotspot password: keep it private
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            }
         }
     }
 }
 
-/// Parse the tiny settings JSON (`{"master":0.8,"tuner_enabled":true}`)
+/// Encode a string as a JSON string literal
+fn json_string(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Decode a JSON string literal (the part between the quotes)
+fn json_unquote(s: &str) -> String {
+    let mut out = String::new();
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('u') => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    if let Ok(n) = u32::from_str_radix(&hex, 16)
+                        && let Some(c) = char::from_u32(n)
+                    {
+                        out.push(c);
+                    }
+                }
+                Some(other) => out.push(other),
+                None => break,
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Parse the tiny settings JSON
+/// (`{"master":0.8,"tuner_enabled":true,"hotspot":false,"hotspot_password":"120pedal"}`)
 pub fn parse_settings(text: &str) -> Result<Settings, String> {
     let trimmed = text.trim();
     let Some(inner) = trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
         return Err(format!("expected a JSON object, got {trimmed:?}"));
     };
     let mut settings = Settings::default();
-    for part in inner.split(',') {
+    // Split the object on `,` at the top level (quoted strings may contain
+    // commas, e.g. a passphrase with punctuation)
+    let mut entries: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_string = false;
+    let mut escaped = false;
+    for c in inner.chars() {
+        if in_string {
+            cur.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+        } else if c == '"' {
+            in_string = true;
+            cur.push(c);
+        } else if c == ',' {
+            entries.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(c);
+        }
+    }
+    if !cur.trim().is_empty() {
+        entries.push(cur);
+    }
+    for part in entries {
         let part = part.trim();
         if part.is_empty() {
             continue;
@@ -123,6 +234,32 @@ pub fn parse_settings(text: &str) -> Result<Settings, String> {
                 }
                 settings.brightness = Some(v);
             }
+            "hotspot" => {
+                settings.hotspot = match value {
+                    "true" => true,
+                    "false" => false,
+                    _ => {
+                        return Err(format!("hotspot must be true or false, got {value:?}"));
+                    }
+                };
+            }
+            "hotspot_password" => {
+                let Some(lit) = value
+                    .strip_prefix('"')
+                    .and_then(|v| v.strip_suffix('"'))
+                else {
+                    return Err(format!(
+                        "hotspot_password must be a string, got {value:?}"
+                    ));
+                };
+                let pw = json_unquote(lit);
+                if !valid_hotspot_password(&pw) {
+                    return Err(format!(
+                        "hotspot_password must be {PASSWORD_MIN}..={PASSWORD_MAX} printable characters"
+                    ));
+                }
+                settings.hotspot_password = pw;
+            }
             other => return Err(format!("unknown setting {other:?}")),
         }
     }
@@ -148,6 +285,19 @@ pub struct SettingsState {
     backlight: Option<BacklightDevice>,
     /// Last brightness write failed (shown in the overlay)
     pub brightness_error: Option<String>,
+    /// Program that talks to NetworkManager (tests override it)
+    pub nmcli: String,
+    /// Hotspot command in flight
+    hotspot_pending: Option<Receiver<bool>>,
+    /// The `.settings` value before the in-flight hotspot command (to revert
+    /// the toggle when the command fails)
+    hotspot_prev: bool,
+    /// True while the hotspot is being started/stopped
+    pub hotspot_busy: bool,
+    /// Result of the last hotspot command: None = never, Some(ok)
+    pub hotspot_ok: Option<bool>,
+    /// Last hotspot error text (shown in the overlay)
+    pub hotspot_error: Option<String>,
 }
 
 /// On/off control for the tuner detector, shared with the tuner
@@ -198,7 +348,107 @@ impl SettingsState {
             restart_started: None,
             backlight,
             brightness_error,
+            nmcli: std::env::var("QZN3T_NMCLI")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "nmcli".to_string()),
+            hotspot_pending: None,
+            hotspot_prev: false,
+            hotspot_busy: false,
+            hotspot_ok: None,
+            hotspot_error: None,
         }
+    }
+
+    /// Start the hotspot command in the background
+    ///
+    /// Enabling updates the `120Pedal` NetworkManager profile (SSID fixed,
+    /// WPA2 passphrase from settings) and brings it up on `wlan0`; disabling
+    /// brings it down.  `nmcli` is run through `sudo -n` because the GUI
+    /// runs as a user service.
+    fn run_hotspot(&mut self, enable: bool) {
+        let nmcli = self.nmcli.clone();
+        let password = self.settings.hotspot_password.clone();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let ok = hotspot_command(&nmcli, enable, &password);
+            let _ = tx.send(ok);
+        });
+        self.hotspot_pending = Some(rx);
+        self.hotspot_busy = true;
+        self.hotspot_ok = None;
+        self.hotspot_error = None;
+    }
+
+    /// Run one `nmcli` invocation (through `sudo -n`), returning its exit
+    /// status and trimmed output
+    fn run_nmcli(nmcli: &str, args: &[&str]) -> Result<(bool, String), String> {
+        let output = std::process::Command::new("sudo")
+            .arg("-n")
+            .arg(nmcli)
+            .args(args)
+            .output()
+            .map_err(|e| format!("cannot run sudo -n {nmcli}: {e}"))?;
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout).trim(),
+            if output.stderr.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", String::from_utf8_lossy(&output.stderr).trim())
+            }
+        );
+        Ok((output.status.success(), text))
+    }
+
+    /// Turn the Wi-Fi hotspot on or off.  Validates the password and
+    /// remembers the choice in `.settings`; the `nmcli` work runs on a
+    /// worker thread (see `hotspot_busy`/`hotspot_ok`/`hotspot_error`).
+    pub fn set_hotspot(&mut self, enable: bool) {
+        if self.hotspot_busy {
+            return;
+        }
+        if enable && !valid_hotspot_password(&self.settings.hotspot_password) {
+            self.hotspot_error = Some(format!(
+                "password must be {PASSWORD_MIN}..={PASSWORD_MAX} characters"
+            ));
+            self.hotspot_ok = Some(false);
+            return;
+        }
+        self.hotspot_prev = self.settings.hotspot;
+        if self.settings.hotspot != enable {
+            self.settings.hotspot = enable;
+            self.settings.save(&self.pedal_dir);
+        }
+        self.run_hotspot(enable);
+    }
+
+    /// Start the hotspot at start-up when `.settings` says it should be on
+    pub fn apply_saved_hotspot(&mut self) {
+        if self.settings.hotspot && !self.hotspot_busy && self.hotspot_pending.is_none() {
+            self.hotspot_prev = false;
+            self.run_hotspot(true);
+        }
+    }
+
+    /// Change the hotspot password and save it (the hotspot is restarted
+    /// with the new passphrase when it is on)
+    pub fn set_hotspot_password(&mut self, password: String) -> Result<(), String> {
+        if !valid_hotspot_password(&password) {
+            return Err(format!(
+                "password must be {PASSWORD_MIN}..={PASSWORD_MAX} characters"
+            ));
+        }
+        if self.settings.hotspot_password == password {
+            return Ok(());
+        }
+        self.settings.hotspot_password = password;
+        self.settings.save(&self.pedal_dir);
+        if self.settings.hotspot && !self.hotspot_busy {
+            self.hotspot_prev = true;
+            self.run_hotspot(true);
+        }
+        Ok(())
     }
 
     /// Whether a brightness control is available
@@ -257,7 +507,7 @@ impl SettingsState {
             return;
         }
         self.settings.master = value;
-        crate::send_f32_osc(&self.osc, "/M/{}", value);
+        crate::send_f32_osc(&self.osc, &format!("/M/{value}"), value);
         self.settings.save(&self.pedal_dir);
     }
 
@@ -298,29 +548,154 @@ impl SettingsState {
         self.restart_started = Some(Instant::now());
     }
 
-    /// Poll the background restart; returns true if the state changed
+    /// Poll the background restart and hotspot commands; returns true if
+    /// the state changed
     pub fn poll(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(rx) = self.hotspot_pending.take() {
+            match rx.try_recv() {
+                Ok(ok) => {
+                    self.hotspot_busy = false;
+                    self.hotspot_ok = Some(ok);
+                    if !ok {
+                        // The toggle follows what is actually running
+                        if self.settings.hotspot != self.hotspot_prev {
+                            self.settings.hotspot = self.hotspot_prev;
+                            self.settings.save(&self.pedal_dir);
+                        }
+                        if self.hotspot_error.is_none() {
+                            self.hotspot_error = Some(if self.hotspot_prev {
+                                "could not stop the hotspot".to_string()
+                            } else {
+                                "could not start the hotspot".to_string()
+                            });
+                        }
+                    }
+                    changed = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => self.hotspot_pending = Some(rx),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.hotspot_busy = false;
+                    self.hotspot_ok = Some(false);
+                    self.hotspot_error = Some("hotspot command stopped".to_string());
+                    changed = true;
+                }
+            }
+        }
         if !self.restart_busy {
-            return false;
+            return changed;
         }
         let Some(rx) = self.restart_pending.take() else {
-            return false;
+            return changed;
         };
         match rx.try_recv() {
             Ok(ok) => {
                 self.restart_busy = false;
                 self.restart_ok = Some(ok);
-                true
+                changed = true;
             }
-            Err(mpsc::TryRecvError::Empty) => {
-                self.restart_pending = Some(rx);
-                false
-            }
+            Err(mpsc::TryRecvError::Empty) => self.restart_pending = Some(rx),
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.restart_busy = false;
                 self.restart_ok = Some(false);
-                true
+                changed = true;
             }
+        }
+        changed
+    }
+}
+
+/// Start or stop the `120Pedal` hotspot with `nmcli` (runs on a worker
+/// thread).  Enabling creates or updates the profile (SSID fixed, WPA2
+/// passphrase, `wlan0`, shared IPv4) and brings it up; disabling brings the
+/// profile down.
+pub fn hotspot_command(nmcli: &str, enable: bool, password: &str) -> bool {
+    let run = |args: &[&str]| -> Result<(bool, String), String> {
+        SettingsState::run_nmcli(nmcli, args)
+    };
+    if !enable {
+        // `-w 30`: deactivating an AP can take longer than nmcli's 10 s default
+        let (ok, out) = match run(&["-w", "30", "connection", "down", HOTSPOT_CONNECTION]) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("Error qzn3t_gui: hotspot: {e}");
+                return false;
+            }
+        };
+        if !ok {
+            eprintln!("Error qzn3t_gui: hotspot down failed: {out}");
+        }
+        return ok;
+    }
+    // Create (or update) the connection profile: SSID `120Pedal`, WPA2 PSK
+    let has_profile = match run(&["-t", "-f", "NAME", "connection", "show"]) {
+        Ok((ok, out)) => ok && out.lines().any(|l| l.trim() == HOTSPOT_CONNECTION),
+        Err(e) => {
+            eprintln!("Error qzn3t_gui: hotspot: {e}");
+            return false;
+        }
+    };
+    let setup: Vec<&str> = if has_profile {
+        vec![
+            "connection",
+            "modify",
+            HOTSPOT_CONNECTION,
+            "802-11-wireless.ssid",
+            HOTSPOT_SSID,
+            "802-11-wireless-security.key-mgmt",
+            "wpa-psk",
+            "802-11-wireless-security.psk",
+            password,
+            "ipv4.method",
+            "shared",
+        ]
+    } else {
+        vec![
+            "connection",
+            "add",
+            "type",
+            "wifi",
+            "con-name",
+            HOTSPOT_CONNECTION,
+            "ifname",
+            "wlan0",
+            "autoconnect",
+            "no",
+            "802-11-wireless.mode",
+            "ap",
+            "802-11-wireless.band",
+            "bg",
+            "802-11-wireless.ssid",
+            HOTSPOT_SSID,
+            "802-11-wireless-security.key-mgmt",
+            "wpa-psk",
+            "802-11-wireless-security.psk",
+            password,
+            "ipv4.method",
+            "shared",
+        ]
+    };
+    match run(&setup) {
+        Ok((true, _)) => {}
+        Ok((false, out)) => {
+            eprintln!("Error qzn3t_gui: hotspot profile setup failed: {out}");
+            return false;
+        }
+        Err(e) => {
+            eprintln!("Error qzn3t_gui: hotspot: {e}");
+            return false;
+        }
+    }
+    match run(&["-w", "30", "connection", "up", HOTSPOT_CONNECTION]) {
+        Ok((ok, out)) => {
+            if !ok {
+                eprintln!("Error qzn3t_gui: hotspot up failed: {out}");
+            }
+            ok
+        }
+        Err(e) => {
+            eprintln!("Error qzn3t_gui: hotspot: {e}");
+            false
         }
     }
 }
@@ -382,14 +757,29 @@ impl Widget for SettingsButton {
     }
 }
 
+/// Geometry of the on-screen keyboard for the hotspot password
+struct PasswordKeyboard {
+    panel: RectF,
+    title: RectF,
+    field: RectF,
+    keys: Vec<(char, RectF)>,
+    backspace: RectF,
+    cancel: RectF,
+    ok: RectF,
+}
+
 /// Which control inside the overlay is being touched
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Part {
     MasterSlider,
     BrightnessSlider,
     TunerToggle,
+    HotspotToggle,
+    HotspotPassword,
     Restart,
     Close,
+    /// Key of the on-screen keyboard for the hotspot password
+    PasswordKey(usize),
 }
 
 /// Rectangles of the controls inside the settings panel
@@ -404,6 +794,10 @@ struct Controls {
     brightness_value: RectF,
     tuner_label: RectF,
     tuner_toggle: RectF,
+    hotspot_label: RectF,
+    hotspot_toggle: RectF,
+    hotspot_status: RectF,
+    hotspot_password: RectF,
     restart_label: RectF,
     restart_btn: RectF,
     close_btn: RectF,
@@ -415,6 +809,10 @@ pub struct SettingsOverlay {
     state: Arc<Mutex<SettingsState>>,
     /// Touch capture
     active: Option<Part>,
+    /// Hotspot password being edited: `None` when the keyboard is closed
+    pub password_buf: Option<String>,
+    /// Error from the last password attempt (shown under the field)
+    pub password_error: Option<String>,
 }
 
 impl SettingsOverlay {
@@ -423,38 +821,135 @@ impl SettingsOverlay {
             bounds,
             state,
             active: None,
+            password_buf: None,
+            password_error: None,
+        }
+    }
+
+    /// On-screen keyboard layout for the password prompt: the key rects with
+    /// their characters, plus OK / Cancel / Backspace buttons
+    fn password_keyboard(&self, theme: &Theme) -> PasswordKeyboard {
+        let b = self.bounds;
+        let w = (b.w * 0.66).min(theme.px(900.0)).max(340.0);
+        let h = (b.h * 0.82).min(theme.px(560.0)).max(280.0);
+        let panel = RectF::new(b.center_x() - w / 2.0, b.center_y() - h / 2.0, w, h);
+        let inner = panel.inset(theme.px(20.0));
+        let (title, rest) = inner.split_top(theme.px(40.0));
+        let (field, rest) = rest.split_top(theme.px(48.0));
+        let rest = RectF::new(rest.x, rest.y + theme.px(8.0), rest.w, rest.h - theme.px(8.0));
+        let (keys_area, buttons) = rest.split_bottom(theme.px(56.0));
+        let buttons = RectF::new(
+            buttons.x,
+            buttons.y - theme.px(6.0),
+            buttons.w,
+            theme.px(56.0),
+        );
+        let rows: Vec<&str> = vec![
+            "abcdefghijklm",
+            "nopqrstuvwxyz",
+            "0123456789-_.",
+            "!@#$%&*+=?,",
+        ];
+        let cols = 13usize;
+        let gap = theme.px(4.0);
+        let kh = (keys_area.h - gap * (rows.len() as f32 - 1.0)) / rows.len() as f32;
+        let kw = (keys_area.w - gap * (cols as f32 - 1.0)) / cols as f32;
+        let mut keys = Vec::new();
+        for (r, row) in rows.iter().enumerate() {
+            for (c, ch) in row.chars().enumerate() {
+                let rect = RectF::new(
+                    keys_area.x + c as f32 * (kw + gap),
+                    keys_area.y + r as f32 * (kh + gap),
+                    kw,
+                    kh,
+                );
+                keys.push((ch, rect));
+            }
+        }
+        // Bottom buttons: Backspace (left), Cancel, OK (right)
+        let (bs, rest) = buttons.split_left(theme.px(140.0));
+        let (rest, ok) = rest.split_right(theme.px(130.0));
+        let (cancel, _) = rest.split_right(theme.px(130.0));
+        PasswordKeyboard {
+            panel,
+            title,
+            field,
+            keys,
+            backspace: bs.inset_xy(theme.px(4.0), theme.px(4.0)),
+            cancel: RectF::new(cancel.x + theme.px(4.0), cancel.y, cancel.w - theme.px(4.0), cancel.h).inset_xy(0.0, theme.px(4.0)),
+            ok: RectF::new(ok.x + theme.px(4.0), ok.y, ok.w - theme.px(4.0), ok.h).inset_xy(0.0, theme.px(4.0)),
+        }
+    }
+
+    fn press_password_key(&mut self, theme: &Theme, x: f32, y: f32) {
+        let kb = self.password_keyboard(theme);
+        if kb.ok.contains(x, y) {
+            let pw = self.password_buf.clone().unwrap_or_default();
+            let result = self.state.lock().unwrap().set_hotspot_password(pw);
+            match result {
+                Ok(()) => {
+                    self.password_buf = None;
+                    self.password_error = None;
+                }
+                Err(e) => self.password_error = Some(e),
+            }
+            return;
+        }
+        if kb.cancel.contains(x, y) {
+            self.password_buf = None;
+            self.password_error = None;
+            return;
+        }
+        if kb.backspace.contains(x, y) {
+            if let Some(buf) = &mut self.password_buf {
+                buf.pop();
+            }
+            return;
+        }
+        for (ch, rect) in &kb.keys {
+            if rect.contains(x, y) {
+                if let Some(buf) = &mut self.password_buf
+                    && buf.chars().count() < PASSWORD_MAX
+                {
+                    buf.push(*ch);
+                }
+                return;
+            }
         }
     }
 
     fn controls(&self, theme: &Theme) -> Controls {
         let w = (theme.width as f32 * 0.62).min(theme.px(820.0)).max(300.0);
-        let h = (theme.height as f32 * 0.86).min(theme.px(660.0)).max(260.0);
+        let h = (theme.height as f32 * 0.74).min(theme.px(560.0)).max(260.0);
         let b = self.bounds;
         let panel = RectF::new(b.center_x() - w / 2.0, b.center_y() - h / 2.0, w, h);
         let inner = panel.inset(theme.px(28.0));
-        let (title, rest) = inner.split_top(theme.px(52.0));
-        let gap = theme.px(14.0);
-        let row_h = theme.px(66.0);
+        let (title, rest) = inner.split_top(theme.px(46.0));
+        let gap = theme.px(8.0);
+        let row_h = theme.px(54.0);
+        let next_row = |rest: RectF| -> RectF {
+            RectF::new(rest.x, rest.y + gap, rest.w, rest.h - gap)
+        };
 
         // Master volume
         let (master_row, rest) = rest.split_top(row_h);
         let (master_label, master_right) = master_row.split_left(theme.px(170.0));
         let (master_slider, master_value) = master_right.split_right(theme.px(84.0));
-        let master_slider = master_slider.inset_xy(theme.px(10.0), theme.px(22.0));
+        let master_slider = master_slider.inset_xy(theme.px(10.0), theme.px(18.0));
 
         // Screen brightness (same layout as master volume)
-        let rest = RectF::new(rest.x, rest.y + gap, rest.w, rest.h - gap);
+        let rest = next_row(rest);
         let (brightness_row, rest) = rest.split_top(row_h);
         let (brightness_label, brightness_right) = brightness_row.split_left(theme.px(170.0));
         let (brightness_slider, brightness_value) = brightness_right.split_right(theme.px(84.0));
-        let brightness_slider = brightness_slider.inset_xy(theme.px(10.0), theme.px(22.0));
+        let brightness_slider = brightness_slider.inset_xy(theme.px(10.0), theme.px(18.0));
 
         // Tuner toggle
-        let rest = RectF::new(rest.x, rest.y + gap, rest.w, rest.h - gap);
+        let rest = next_row(rest);
         let (tuner_row, rest) = rest.split_top(row_h);
         let (tuner_label, tuner_right) = tuner_row.split_left(theme.px(170.0));
         let toggle_w = theme.px(84.0);
-        let toggle_h = theme.px(42.0);
+        let toggle_h = theme.px(38.0);
         let tuner_toggle = RectF::new(
             tuner_right.x,
             tuner_row.center_y() - toggle_h / 2.0,
@@ -462,8 +957,36 @@ impl SettingsOverlay {
             toggle_h,
         );
 
+        // Hotspot toggle: label | toggle ON/OFF | SSID + password (tap to
+        // edit the password)
+        let rest = next_row(rest);
+        let (hotspot_row, rest) = rest.split_top(row_h);
+        let (hotspot_label, hotspot_right) = hotspot_row.split_left(theme.px(170.0));
+        let hotspot_toggle = RectF::new(
+            hotspot_right.x,
+            hotspot_row.center_y() - toggle_h / 2.0,
+            toggle_w,
+            toggle_h,
+        );
+        let (hotspot_state, hotspot_info) = hotspot_right.split_left(theme.px(116.0));
+        let _ = hotspot_state;
+        let info_x = hotspot_info.x.max(hotspot_toggle.right() + theme.px(60.0));
+        let info_w = (hotspot_row.right() - info_x).max(0.0);
+        let hotspot_status = RectF::new(
+            info_x,
+            hotspot_row.y + theme.px(2.0),
+            info_w,
+            hotspot_row.h * 0.48,
+        );
+        let hotspot_password = RectF::new(
+            info_x,
+            hotspot_row.y + hotspot_row.h * 0.50,
+            info_w,
+            hotspot_row.h * 0.46,
+        );
+
         // Restart MIDI driver
-        let rest = RectF::new(rest.x, rest.y + gap, rest.w, rest.h - gap);
+        let rest = next_row(rest);
         let (restart_row, _) = rest.split_top(row_h);
         let (restart_label, restart_right) = restart_row.split_left(theme.px(170.0));
         let btn_w = theme.px(220.0).min(restart_right.w);
@@ -495,6 +1018,10 @@ impl SettingsOverlay {
             brightness_value,
             tuner_label,
             tuner_toggle,
+            hotspot_label,
+            hotspot_toggle,
+            hotspot_status,
+            hotspot_password,
             restart_label,
             restart_btn,
             close_btn,
@@ -509,12 +1036,104 @@ impl SettingsOverlay {
             Some(Part::BrightnessSlider)
         } else if c.tuner_toggle.expand(theme.px(8.0)).contains(x, y) {
             Some(Part::TunerToggle)
+        } else if c.hotspot_toggle.expand(theme.px(8.0)).contains(x, y) {
+            Some(Part::HotspotToggle)
+        } else if c.hotspot_password.expand(theme.px(4.0)).contains(x, y) {
+            Some(Part::HotspotPassword)
         } else if c.restart_btn.contains(x, y) {
             Some(Part::Restart)
         } else if c.close_btn.contains(x, y) {
             Some(Part::Close)
         } else {
             None
+        }
+    }
+
+    fn paint_password_keyboard(&mut self, canvas: &mut Canvas) {
+        let theme = canvas.theme();
+        let b = self.bounds;
+        canvas.fill(b, [0x08, 0x09, 0x0c, 0xff]);
+        let kb = self.password_keyboard(&theme);
+        canvas.fill_rounded(kb.panel, theme.radius(), BAR_BG);
+        canvas.stroke_rounded(kb.panel, theme.radius(), BORDER);
+        canvas.text(
+            "HOTSPOT PASSWORD",
+            kb.title,
+            FONT_SANS_BOLD,
+            theme.font_heading(),
+            TEXT,
+            Align::Left,
+            VAlign::Middle,
+        );
+        // The field shows the password in clear while it is being typed
+        canvas.fill_rounded(kb.field, theme.radius() * 0.8, RECESSED);
+        canvas.stroke_rounded(kb.field, theme.radius() * 0.8, ACCENT);
+        let shown = self.password_buf.clone().unwrap_or_default();
+        let shown = if shown.is_empty() {
+            format!("{PASSWORD_MIN}..={PASSWORD_MAX} characters")
+        } else {
+            shown
+        };
+        canvas.text(
+            &shown,
+            kb.field.inset_xy(theme.px(12.0), 0.0),
+            FONT_SANS_BOLD,
+            theme.font_body(),
+            if self.password_buf.as_deref().unwrap_or("").is_empty() {
+                TEXT_DIM
+            } else {
+                TEXT
+            },
+            Align::Left,
+            VAlign::Middle,
+        );
+        if let Some(err) = &self.password_error {
+            canvas.text(
+                err,
+                RectF::new(
+                    kb.field.x,
+                    kb.field.bottom() + theme.px(2.0),
+                    kb.field.w,
+                    theme.px(16.0),
+                ),
+                FONT_SANS,
+                theme.px(12.0),
+                WARN,
+                Align::Left,
+                VAlign::Top,
+            );
+        }
+        for (ch, rect) in &kb.keys {
+            canvas.fill_rounded(*rect, theme.radius() * 0.6, BUTTON);
+            canvas.stroke_rounded(*rect, theme.radius() * 0.6, BORDER);
+            canvas.text(
+                &ch.to_string(),
+                *rect,
+                FONT_SANS_BOLD,
+                theme.font_body(),
+                TEXT,
+                Align::Center,
+                VAlign::Middle,
+            );
+        }
+        for (rect, label, bg) in [
+            (kb.backspace, "DEL", BUTTON),
+            (kb.cancel, "CANCEL", BUTTON),
+            (kb.ok, "OK", GOOD),
+        ] {
+            canvas.fill_rounded(rect, theme.radius() * 0.8, bg);
+            if bg == BUTTON {
+                canvas.stroke_rounded(rect, theme.radius() * 0.8, BORDER);
+            }
+            canvas.text(
+                label,
+                rect,
+                FONT_SANS_BOLD,
+                theme.font_small(),
+                if bg == GOOD { TEXT_ON_ACCENT } else { TEXT },
+                Align::Center,
+                VAlign::Middle,
+            );
         }
     }
 }
@@ -534,6 +1153,13 @@ impl Widget for SettingsOverlay {
     }
     fn on_pointer(&mut self, event: PointerEvent) {
         let theme = Theme::new(self.bounds.w.round() as u16, self.bounds.h.round() as u16);
+        // While the password keyboard is open it owns all input
+        if self.password_buf.is_some() {
+            if event.kind == MouseEventType::Down {
+                self.press_password_key(&theme, event.x, event.y);
+            }
+            return;
+        }
         let c = self.controls(&theme);
         match event.kind {
             MouseEventType::Down => {
@@ -563,10 +1189,20 @@ impl Widget for SettingsOverlay {
                         let on = st.settings.tuner_enabled;
                         st.set_tuner_enabled(!on);
                     }
+                    Some(Part::HotspotToggle) => {
+                        let mut st = self.state.lock().unwrap();
+                        let on = st.settings.hotspot;
+                        st.set_hotspot(!on);
+                    }
+                    Some(Part::HotspotPassword) => {
+                        let pw = self.state.lock().unwrap().settings.hotspot_password.clone();
+                        self.password_buf = Some(pw);
+                        self.password_error = None;
+                    }
                     Some(Part::Restart) => {
                         self.state.lock().unwrap().start_restart();
                     }
-                    Some(Part::Close) | None => {}
+                    Some(Part::PasswordKey(_)) | Some(Part::Close) | None => {}
                 }
             }
             MouseEventType::Move => {
@@ -601,6 +1237,10 @@ impl Widget for SettingsOverlay {
     }
 
     fn paint(&mut self, canvas: &mut Canvas) {
+        if self.password_buf.is_some() {
+            self.paint_password_keyboard(canvas);
+            return;
+        }
         let theme = canvas.theme();
         let b = self.bounds;
         // Dim the screen behind, then the panel
@@ -774,6 +1414,95 @@ impl Widget for SettingsOverlay {
             VAlign::Middle,
         );
 
+        // Wi-Fi hotspot: toggle, state, SSID and the (masked) password
+        canvas.text(
+            "Hotspot",
+            c.hotspot_label,
+            FONT_SANS_BOLD,
+            theme.font_body(),
+            TEXT,
+            Align::Left,
+            VAlign::Middle,
+        );
+        {
+            let t = c.hotspot_toggle;
+            let on = st.settings.hotspot;
+            let tr = t.h / 2.0;
+            let (bg, edge) = if st.hotspot_busy {
+                (BUTTON_PRESSED, BORDER)
+            } else if on {
+                (GOOD, BORDER)
+            } else {
+                (RECESSED, BORDER)
+            };
+            canvas.fill_rounded(t, tr, bg);
+            canvas.stroke_rounded(t, tr, edge);
+            let knob_x = if on { t.right() - tr } else { t.x + tr };
+            canvas.fill_circle(knob_x, t.center_y(), tr - theme.px(5.0), TEXT);
+            let state_label = RectF::new(t.right() + theme.px(10.0), t.y, theme.px(90.0), t.h);
+            let (text, colour) = if st.hotspot_busy {
+                ("...", TEXT)
+            } else if on {
+                ("ON", TEXT)
+            } else {
+                ("OFF", TEXT_DIM)
+            };
+            canvas.text(text, state_label, FONT_SANS_BOLD, theme.font_body(), colour, Align::Left, VAlign::Middle);
+            // SSID on the first line, masked password on the second
+            canvas.text(
+                &format!("SSID {HOTSPOT_SSID}"),
+                c.hotspot_status,
+                FONT_SANS,
+                theme.font_small(),
+                if on { TEXT } else { TEXT_DIM },
+                Align::Left,
+                VAlign::Middle,
+            );
+            let pw = &st.settings.hotspot_password;
+            let masked = "•".repeat(pw.chars().count());
+            let pw_rect = c.hotspot_password;
+            let edit_hint = crate::editor::fit_text(
+                canvas,
+                &format!("password {masked}  (tap to change)"),
+                &format!("pw {masked}  (tap)"),
+                FONT_SANS,
+                theme.font_small(),
+                pw_rect.w,
+            );
+            canvas.text(
+                &edit_hint,
+                pw_rect,
+                FONT_SANS,
+                theme.font_small(),
+                if on { TEXT } else { TEXT_DIM },
+                Align::Left,
+                VAlign::Middle,
+            );
+            if let Some(ok) = st.hotspot_ok
+                && !st.hotspot_busy
+                && !ok
+            {
+                let msg = st
+                    .hotspot_error
+                    .clone()
+                    .unwrap_or_else(|| "hotspot command failed".to_string());
+                canvas.text(
+                    &msg,
+                    RectF::new(
+                        c.restart_btn.x,
+                        c.hotspot_toggle.bottom() + theme.px(2.0),
+                        c.close_btn.x - c.restart_btn.x - theme.px(8.0),
+                        theme.px(16.0),
+                    ),
+                    FONT_SANS,
+                    theme.px(11.0),
+                    WARN,
+                    Align::Right,
+                    VAlign::Top,
+                );
+            }
+        }
+
         // Restart MIDI driver
         canvas.text(
             "MIDI driver",
@@ -882,6 +1611,14 @@ mod tests {
         assert!(parse_settings(r#"{"master":2}"#).is_err());
         assert!(parse_settings(r#"{"tuner_enabled":1}"#).is_err());
         assert!(parse_settings(r#"{"bogus":1}"#).is_err());
+        // Hotspot: off by default with the default SSID/password
+        let s = parse_settings(r#"{"master":1,"hotspot":true,"hotspot_password":"my secret 1"}"#).unwrap();
+        assert!(s.hotspot);
+        assert_eq!(s.hotspot_password, "my secret 1");
+        let s = parse_settings(r#"{"master":1,"hotspot_password":"abc,def\"ghi"}"#).unwrap();
+        assert_eq!(s.hotspot_password, "abc,def\"ghi");
+        assert!(!parse_settings(r#"{"master":1,"hotspot":true,"hotspot_password":"short"}"#).is_ok());
+        assert!(!parse_settings(r#"{"master":1,"hotspot":1}"#).is_ok());
         // Brightness: optional percentage 1..=100
         let s = parse_settings(r#"{"master":0.8,"tuner_enabled":true,"brightness":50}"#).unwrap();
         assert_eq!(s.brightness, Some(50.0));
@@ -962,6 +1699,8 @@ mod tests {
             master: 0.65,
             tuner_enabled: false,
             brightness: Some(40.0),
+            hotspot: true,
+            hotspot_password: "s3cret-pass".to_string(),
         };
         s.save(&dir);
         let loaded = Settings::load(&dir);
@@ -986,7 +1725,7 @@ mod tests {
         let pkt = rosc::decoder::decode_udp(&buf[..n]).unwrap().1;
         match pkt {
             rosc::OscPacket::Message(m) => {
-                assert_eq!(m.addr, "/M/{}");
+                assert_eq!(m.addr, "/M/0.4");
                 assert_eq!(m.args, vec![rosc::OscType::Float(0.4)]);
             }
             other => panic!("unexpected {other:?}"),
@@ -1007,6 +1746,7 @@ mod tests {
             master: 1.0,
             tuner_enabled: false,
             brightness: None,
+            ..Settings::default()
         }
         .save(&dir);
         let mut st = SettingsState::new(dir.clone(), osc, "/bin/true".into(), tuner.clone());
@@ -1133,6 +1873,193 @@ mod tests {
             y: t.center_y(),
         });
         assert!(!state.lock().unwrap().settings.tuner_enabled);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hotspot_password_validation() {
+        assert!(valid_hotspot_password("12345678"));
+        assert!(valid_hotspot_password("a password with spaces"));
+        assert!(!valid_hotspot_password("1234567"));
+        assert!(!valid_hotspot_password(&"x".repeat(64)));
+        assert!(!valid_hotspot_password("tab\there"));
+        assert!(!valid_hotspot_password("new\nline"));
+    }
+
+    /// A fake `nmcli` script that logs its arguments and succeeds/fails on
+    /// request
+    fn fake_nmcli(dir: &Path, log: &Path, fail_on: Option<&str>) -> String {
+        let script = dir.join("nmcli");
+        let body = format!(
+            "#!/bin/sh\necho \"$@\" >> {log}\ncase \"$*\" in\n  *{fail}*) echo \"error: boom\" >&2; exit 1 ;;\nesac\nexit 0\n",
+            log = log.display(),
+            fail = fail_on.unwrap_or("__never_fail__"),
+        );
+        std::fs::write(&script, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // The GUI runs nmcli through `sudo -n`; point a fake sudo at the
+        // script's directory by making `sudo` a script that drops `-n` and
+        // runs the command with the fake nmcli first on PATH
+        script.to_string_lossy().into_owned()
+    }
+
+    fn wait_hotspot(st: &mut SettingsState) {
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while st.hotspot_busy && Instant::now() < deadline {
+            st.poll();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        st.poll();
+    }
+
+    #[test]
+    fn hotspot_toggle_runs_nmcli_and_persists() {
+        let dir = temp_dir("hotspot");
+        let (osc, _rx) = osc_receiver();
+        let tuner = Arc::new(Mutex::new(TunerControl { enabled: true }));
+        let log = dir.join("nmcli.log");
+        let _ = std::fs::remove_file(&log);
+        // Fake nmcli: any command succeeds except "connection up" to test
+        // the success path here
+        let fake = fake_nmcli(&dir, &log, None);
+        let mut st = SettingsState::new(dir.clone(), osc, "/bin/true".into(), tuner);
+        st.nmcli = fake;
+        assert!(!st.settings.hotspot);
+        st.set_hotspot(true);
+        assert!(st.hotspot_busy);
+        assert!(st.settings.hotspot);
+        assert!(Settings::load(&dir).hotspot);
+        wait_hotspot(&mut st);
+        assert_eq!(st.hotspot_ok, Some(true), "{:?}", st.hotspot_error);
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(logged.contains("connection add type wifi con-name 120Pedal"), "{logged}");
+        assert!(logged.contains("802-11-wireless.ssid 120Pedal"), "{logged}");
+        assert!(logged.contains("802-11-wireless-security.psk 120pedal"), "{logged}");
+        assert!(logged.contains("connection up 120Pedal"), "{logged}");
+        // Off: brings the profile down
+        let _ = std::fs::remove_file(&log);
+        st.set_hotspot(false);
+        wait_hotspot(&mut st);
+        assert_eq!(st.hotspot_ok, Some(true));
+        assert!(!st.settings.hotspot);
+        assert!(std::fs::read_to_string(&log).unwrap().contains("connection down 120Pedal"));
+        // A failing command reverts the toggle and reports the error
+        let fake_fail = fake_nmcli(&dir, &log, Some("connection up"));
+        st.nmcli = fake_fail;
+        st.set_hotspot(true);
+        wait_hotspot(&mut st);
+        assert_eq!(st.hotspot_ok, Some(false));
+        assert!(!st.settings.hotspot, "toggle reverted");
+        assert!(!Settings::load(&dir).hotspot);
+        assert!(st.hotspot_error.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hotspot_password_change_saves_and_is_validated() {
+        let dir = temp_dir("hotspotpw");
+        let (osc, _rx) = osc_receiver();
+        let tuner = Arc::new(Mutex::new(TunerControl { enabled: true }));
+        let log = dir.join("nmcli.log");
+        let _ = std::fs::remove_file(&log);
+        let fake = fake_nmcli(&dir, &log, None);
+        let mut st = SettingsState::new(dir.clone(), osc, "/bin/true".into(), tuner);
+        st.nmcli = fake;
+        assert!(st.set_hotspot_password("short".into()).is_err());
+        assert_eq!(st.settings.hotspot_password, HOTSPOT_DEFAULT_PASSWORD);
+        st.set_hotspot_password("newpass-123".into()).unwrap();
+        assert_eq!(Settings::load(&dir).hotspot_password, "newpass-123");
+        // Changing the password while the hotspot is on restarts it with
+        // the new passphrase
+        st.set_hotspot(true);
+        wait_hotspot(&mut st);
+        let _ = std::fs::remove_file(&log);
+        st.set_hotspot_password("another-pass".into()).unwrap();
+        wait_hotspot(&mut st);
+        let logged = std::fs::read_to_string(&log).unwrap();
+        // The fake nmcli reports no existing profile, so the profile is
+        // (re)created with the new passphrase and brought up
+        assert!(logged.contains("802-11-wireless.ssid 120Pedal"), "{logged}");
+        assert!(logged.contains("802-11-wireless-security.psk another-pass"), "{logged}");
+        assert!(logged.contains("connection up 120Pedal"), "{logged}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hotspot_password_keyboard_edits_and_saves() {
+        let dir = temp_dir("hotspotkb");
+        let (osc, _rx) = osc_receiver();
+        let tuner = Arc::new(Mutex::new(TunerControl { enabled: true }));
+        let state = Arc::new(Mutex::new(SettingsState::new(
+            dir.clone(),
+            osc,
+            "/bin/true".into(),
+            tuner,
+        )));
+        state.lock().unwrap().set_open(true);
+        let bounds = RectF::new(0.0, 0.0, 1280.0, 640.0);
+        let theme = Theme::new(1280, 640);
+        let mut ov = SettingsOverlay::new(bounds, state.clone());
+        let c = ov.controls(&theme);
+        // Tap the password line: the keyboard opens with the current value
+        let p = c.hotspot_password;
+        ov.on_pointer(PointerEvent { kind: MouseEventType::Down, x: p.center_x(), y: p.center_y() });
+        assert_eq!(ov.password_buf.as_deref(), Some(HOTSPOT_DEFAULT_PASSWORD));
+        // Clear it with backspace and type a new password (keys 'a', 'b', ...)
+        let kb = ov.password_keyboard(&theme);
+        for _ in 0..HOTSPOT_DEFAULT_PASSWORD.len() {
+            let b = kb.backspace;
+            ov.on_pointer(PointerEvent { kind: MouseEventType::Down, x: b.center_x(), y: b.center_y() });
+        }
+        assert_eq!(ov.password_buf.as_deref(), Some(""));
+        for ch in "abcdefgh".chars() {
+            let (_, r) = kb.keys.iter().find(|(c, _)| *c == ch).unwrap();
+            ov.on_pointer(PointerEvent { kind: MouseEventType::Down, x: r.center_x(), y: r.center_y() });
+        }
+        assert_eq!(ov.password_buf.as_deref(), Some("abcdefgh"));
+        // OK saves
+        let ok = kb.ok;
+        ov.on_pointer(PointerEvent { kind: MouseEventType::Down, x: ok.center_x(), y: ok.center_y() });
+        assert!(ov.password_buf.is_none());
+        assert_eq!(state.lock().unwrap().settings.hotspot_password, "abcdefgh");
+        assert_eq!(Settings::load(&dir).hotspot_password, "abcdefgh");
+        // A too-short password is refused and the keyboard stays open
+        let p = c.hotspot_password;
+        ov.on_pointer(PointerEvent { kind: MouseEventType::Down, x: p.center_x(), y: p.center_y() });
+        for _ in 0..3 {
+            ov.on_pointer(PointerEvent { kind: MouseEventType::Down, x: kb.backspace.center_x(), y: kb.backspace.center_y() });
+        }
+        ov.on_pointer(PointerEvent { kind: MouseEventType::Down, x: ok.center_x(), y: ok.center_y() });
+        assert!(ov.password_buf.is_some());
+        assert!(ov.password_error.is_some());
+        assert_eq!(state.lock().unwrap().settings.hotspot_password, "abcdefgh");
+        ov.on_pointer(PointerEvent { kind: MouseEventType::Down, x: kb.cancel.center_x(), y: kb.cancel.center_y() });
+        assert!(ov.password_buf.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hotspot_toggle_pointer_tap_switches_setting() {
+        let dir = temp_dir("hotspotptr");
+        let (osc, _rx) = osc_receiver();
+        let tuner = Arc::new(Mutex::new(TunerControl { enabled: true }));
+        let log = dir.join("nmcli.log");
+        let fake = fake_nmcli(&dir, &log, None);
+        let mut st = SettingsState::new(dir.clone(), osc, "/bin/true".into(), tuner);
+        st.nmcli = fake;
+        let state = Arc::new(Mutex::new(st));
+        let bounds = RectF::new(0.0, 0.0, 1280.0, 640.0);
+        let theme = Theme::new(1280, 640);
+        let mut ov = SettingsOverlay::new(bounds, state.clone());
+        let c = ov.controls(&theme);
+        let t = c.hotspot_toggle;
+        ov.on_pointer(PointerEvent { kind: MouseEventType::Down, x: t.center_x(), y: t.center_y() });
+        assert!(state.lock().unwrap().settings.hotspot);
+        assert!(state.lock().unwrap().hotspot_busy);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

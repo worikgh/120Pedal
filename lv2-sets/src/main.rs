@@ -129,7 +129,7 @@ fn emit(dir: &Path, output: Option<&Path>, write: bool) -> i32 {
         match ps::write_generated_files(&assignment, &boards, dir) {
             Ok(g) => {
                 println!(
-                    "wrote {}/Initialise, {} pedal_<N> file(s), .names",
+                    "wrote {}/Initialise, {} pedal_<N> file(s), .names, pedal.cfg",
                     dir.display(),
                     g.activations.len()
                 );
@@ -238,20 +238,7 @@ fn emit_pedal_cfg(dir: &Path) -> i32 {
             return 1;
         }
     };
-    let mut out = String::new();
-    for s in &assignment.slots {
-        match &s.board {
-            Some(_) => {
-                let _ = writeln!(out, "j LV2 {} pedal_{}", s.slot, s.slot);
-            }
-            None => {
-                // An empty switch still needs an entry so jack_midi knows the
-                // slot exists; point it at an empty pedal_<N> file
-                let _ = writeln!(out, "j LV2 {} pedal_{}", s.slot, s.slot);
-            }
-        }
-    }
-    print!("{out}");
+    print!("{}", ps::pedal_cfg_text(&assignment));
     0
 }
 

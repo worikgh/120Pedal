@@ -22,35 +22,43 @@ chomp $MH_PID;
 $MH_PID or die "cfgEffects: mod-host not running";
 
 ## Pass the configuration file for `jack_midi` so only pedals required
-## are created
-my $jack_midi_cfg = shift or die "Pass the configuration file for `jack_midi`";
--r $jack_midi_cfg or die "$!: Cannot read $jack_midi_cfg";
+## are created.  With `--generated` the files have already been written by
+## the local editor's generator (`lv2-sets write`: PEDALS/boards/*.json +
+## PEDALS/switches.json) and are applied as they are.
+my $generated = 0;
+my (@lv2_init, %lv2_activation, @mono_init, %mono_activation);
+my $jack_midi_cfg = shift or die "Pass the configuration file for `jack_midi` (or --generated)";
+if($jack_midi_cfg eq '--generated'){
+    $generated = 1;
+    $jack_midi_cfg = undef;
+}else{
+    -r $jack_midi_cfg or die "$!: Cannot read $jack_midi_cfg";
+    # Get the names of the LV2 pedals that need to be created
+    my @lv2_names = map{
+        chomp;
+        s/^j +LV2 +\d+ +//;
+        $_
+    } grep {/^j +LV2 +\d+ +/} `cat $jack_midi_cfg`;
 
-# Get the names of the LV2 pedals that need to be created
-my @lv2_names = map{
-    chomp;
-    s/^j +LV2 +\d+ +//;
-    $_
-} grep {/^j +LV2 +\d+ +/} `cat $jack_midi_cfg`;
+    # Get the names of the MONO pedals that need to be created
+    my @mono_names = map{
+        chomp;
+        s/^j +LV2 +\d+ +//;
+        $_
+    } grep {/^j +MONO +\d+ +/} `cat $jack_midi_cfg`;
 
-# Get the names of the MONO pedals that need to be created
-my @mono_names = map{
-    chomp;
-    s/^j +MONO +\d+ +//;
-    $_
-} grep {/^j +MONO +\d+ +/} `cat $jack_midi_cfg`;
+    ## Get the set of commands to initialise the LV2 effect simulators and
+    ## the commands to activate them.
+    my ($lv2_init_ref, $lv2_activation_ref) = &getLV2(@lv2_names);
+    @lv2_init = @$lv2_init_ref;
+    %lv2_activation = %$lv2_activation_ref;
 
-## Get the set of commands to initialise the LV2 effect simulators and
-## the commands to activate them.
-my ($lv2_init_ref, $lv2_activation_ref) = &getLV2(@lv2_names);
-my @lv2_init = @$lv2_init_ref;
-my %lv2_activation = %$lv2_activation_ref;
-
-## Get the set of commands to initialise the MONO effect simulators and
-## the commands to activate them.
-my ($mono_init_ref, $mono_activation_ref) = &getMONO(@mono_names);
-my @mono_init = @$mono_init_ref;
-my %mono_activation = %$mono_activation_ref;
+    ## Get the set of commands to initialise the MONO effect simulators and
+    ## the commands to activate them.
+    my ($mono_init_ref, $mono_activation_ref) = &getMONO(@mono_names);
+    @mono_init = @$mono_init_ref;
+    %mono_activation = %$mono_activation_ref;
+}
 
 ## The directory this scrip is in
 my $HOME = realpath($FindBin::RealBin);
@@ -62,48 +70,55 @@ if(!defined($pedal_dir)){
 -e $pedal_dir or mkdir $pedal_dir;
 -d $pedal_dir or die "'$pedal_dir' not a directory";
 
-## Clear out old files.  There are is a README.md documentation file
-## that should not be deleted.
-opendir(my $dir, $pedal_dir) or die "$!: $pedal_dir";
-foreach my $fn (readdir($dir)){
-    $fn =~ /^\./ and next;
-    $fn eq 'README.md' and next;
-    my $path_to_delete = $pedal_dir .'/'. $fn;
-    ## `boards/` holds the local LV2 editor's pedalboard files and
-    ## `switches.json` the switch assignment: they are inputs, not generated
-    ## output, so keep them (the editor rewrites Initialise/pedal_N/.names
-    ## itself on SAVE; cfgEffects only regenerates from the mod-ui boards).
-    next if $fn eq 'boards' or $fn eq 'switches.json';
-    next if -d $path_to_delete;
-    unlink($path_to_delete) or die "$!: $path_to_delete";
-}
-
-# The new files that define effects: Initialisation
-# TODO: The initialisation file is a hang over from when this was two
-# processes that ran at different times.  Now this is one process the
-# initialisation file can be dispensed with.
 my $initialise_fn = $pedal_dir.'/Initialise';
-{
-    open(my $fh, ">", $initialise_fn) or die "$!: $initialise_fn";
-    print $fh join("\n", @lv2_init)."\n";
-    print $fh join("\n", @mono_init)."\n";
-    close($fh) or die  "$!: $initialise_fn";
-}
+if($generated){
+    ## The generator (`lv2-sets write`) already wrote `Initialise`,
+    ## `pedal_<N>` and `.names` from `boards/` + `switches.json`: keep them
+    ## and use them as they are.
+    -r $initialise_fn or die "cfgEffects: $initialise_fn not found (run lv2-sets write first)";
+}else{
+    ## Clear out old files.  There is is a README.md documentation file
+    ## that should not be deleted.
+    opendir(my $dir, $pedal_dir) or die "$!: $pedal_dir";
+    foreach my $fn (readdir($dir)){
+        $fn =~ /^\./ and next;
+        $fn eq 'README.md' and next;
+        my $path_to_delete = $pedal_dir .'/'. $fn;
+        ## `boards/` holds the local LV2 editor's pedalboard files and
+        ## `switches.json` the switch assignment: they are inputs, not generated
+        ## output, so keep them (the editor rewrites Initialise/pedal_N/.names
+        ## itself on SAVE; cfgEffects only regenerates from the mod-ui boards).
+        next if $fn eq 'boards' or $fn eq 'switches.json' or $fn eq 'pedal.cfg';
+        next if -d $path_to_delete;
+        unlink($path_to_delete) or die "$!: $path_to_delete";
+    }
 
-# The new files that define effects: Activation
-foreach my $pedal_name (sort keys %lv2_activation){
-    my $activation_fn = $pedal_dir."/$pedal_name";
-    open(my $fh, ">", $activation_fn) or die "$!: $activation_fn";
-    my @activaton_cmd = @{$lv2_activation{$pedal_name}};
-    print $fh join("\n", @activaton_cmd)."\n";
-    close($fh) or die "$!: $activation_fn";
-}
-foreach my $pedal_name (sort keys %mono_activation){
-    my $activation_fn = $pedal_dir."/$pedal_name";
-    open(my $fh, ">", $activation_fn) or die "$!: $activation_fn";
-    my @activaton_cmd = @{$mono_activation{$pedal_name}};
-    print $fh join("\n", @activaton_cmd)."\n";
-    close($fh) or die "$!: $activation_fn";
+    # The new files that define effects: Initialisation
+    # TODO: The initialisation file is a hang over from when this was two
+    # processes that ran at different times.  Now this is one process the
+    # initialisation file can be dispensed with.
+    {
+        open(my $fh, ">", $initialise_fn) or die "$!: $initialise_fn";
+        print $fh join("\n", @lv2_init)."\n";
+        print $fh join("\n", @mono_init)."\n";
+        close($fh) or die  "$!: $initialise_fn";
+    }
+
+    # The new files that define effects: Activation
+    foreach my $pedal_name (sort keys %lv2_activation){
+        my $activation_fn = $pedal_dir."/$pedal_name";
+        open(my $fh, ">", $activation_fn) or die "$!: $activation_fn";
+        my @activaton_cmd = @{$lv2_activation{$pedal_name}};
+        print $fh join("\n", @activaton_cmd)."\n";
+        close($fh) or die "$!: $activation_fn";
+    }
+    foreach my $pedal_name (sort keys %mono_activation){
+        my $activation_fn = $pedal_dir."/$pedal_name";
+        open(my $fh, ">", $activation_fn) or die "$!: $activation_fn";
+        my @activaton_cmd = @{$mono_activation{$pedal_name}};
+        print $fh join("\n", @activaton_cmd)."\n";
+        close($fh) or die "$!: $activation_fn";
+    }
 }
 
 ## Initialise the effects

@@ -22,7 +22,7 @@ use notify::{Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use pedal_state::{PedalState, SlotNames, parse_colour, read_state, write_state};
 use simple::event::MouseEventType;
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -245,6 +245,12 @@ impl EffectCard {
     }
     pub fn select(&self, selected: bool) {
         *self.selected.borrow_mut() = selected;
+    }
+    /// Update the card's label and accent (e.g. after the editor saved a
+    /// board rename / reassignment / recolour)
+    pub fn set_labels(&mut self, name: String, accent: Option<Colour>) {
+        self.name = name;
+        self.accent = accent;
     }
     pub fn is_selected(&self) -> bool {
         *self.selected.borrow()
@@ -571,6 +577,55 @@ pub struct EffectStrip {
     initialised: bool,
     /// A pointer event touched a card since the last `poll`
     input_dirty: bool,
+    /// Signature of the name sources (`switches.json`, `boards/`, `.names`)
+    /// last read, so a change made by the editor's SAVE is picked up
+    names_sig: Option<NamesSig>,
+    /// Throttle for the name-signature check
+    last_names_check: Option<Instant>,
+}
+
+/// Modification-time signature of the files that give the cards their names
+/// and colours
+type NamesSig = Vec<(String, Option<std::time::SystemTime>)>;
+
+/// Modification times of `switches.json`, `.names`, the `boards/` directory
+/// and each `boards/*.json`
+fn names_signature(pedals_dir: &Path) -> NamesSig {
+    let mut sig: NamesSig = Vec::new();
+    let mut push = |path: PathBuf| {
+        let t = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        sig.push((path.to_string_lossy().into_owned(), t));
+    };
+    push(pedals_dir.join("switches.json"));
+    push(pedals_dir.join(".names"));
+    let boards_dir = pedals_dir.join("boards");
+    push(boards_dir.clone());
+    if let Ok(entries) = std::fs::read_dir(&boards_dir) {
+        let mut files: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+            .collect();
+        files.sort();
+        for f in files {
+            push(f);
+        }
+    }
+    sig
+}
+
+/// The slot names/colours for the main screen: from `switches.json` +
+/// `boards/` when boards are assigned, else the `.names` file
+pub fn slot_names_from_disk(pedals_dir: &Path) -> Option<SlotNames> {
+    if let Ok(boards) = pedal_state::load_boards(pedals_dir)
+        && let Ok(assignment) = pedal_state::load_assignment(pedals_dir)
+        && boards
+            .iter()
+            .any(|b| assignment.slots.iter().any(|s| s.board.as_deref() == Some(b.name.as_str())))
+    {
+        return Some(crate::editor::names_from_boards(&assignment, &boards));
+    }
+    pedal_state::load_names(pedals_dir).ok().flatten()
 }
 
 impl EffectStrip {
@@ -582,6 +637,7 @@ impl EffectStrip {
     ) -> Self {
         let (state_tx, state_rx) = channel();
         let _jh = monitor_pedal_state(state_tx, pedal_state.clone(), pedals_dir.clone());
+        let names_sig = Some(names_signature(&pedals_dir));
         Self {
             bounds,
             pedal_state,
@@ -591,7 +647,39 @@ impl EffectStrip {
             state_dirty: false,
             initialised: false,
             input_dirty: false,
+            names_sig,
+            last_names_check: None,
         }
+    }
+
+    /// Re-read the card names/colours when their files changed on disk
+    /// (the editor's SAVE rewrites `switches.json` / `boards/`), at most
+    /// every 500 ms.  Returns true when a card's label changed.
+    fn refresh_names(&mut self) -> bool {
+        let due = self
+            .last_names_check
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(500));
+        if !due {
+            return false;
+        }
+        self.last_names_check = Some(Instant::now());
+        let sig = names_signature(&self.pedals_dir);
+        if self.names_sig.as_ref() == Some(&sig) {
+            return false;
+        }
+        self.names_sig = Some(sig);
+        let names = slot_names_from_disk(&self.pedals_dir);
+        let mut changed = false;
+        for c in self.cards.iter_mut() {
+            let slot = c.channel.idx;
+            let name = effect_name(slot, names.as_ref());
+            let accent = effect_colour(slot, names.as_ref());
+            if c.name != name || c.accent != accent {
+                c.set_labels(name, accent);
+                changed = true;
+            }
+        }
+        changed
     }
 
     #[cfg(test)]
@@ -630,6 +718,7 @@ impl EffectStrip {
         if let Ok(r_state) = self.state_rx.try_recv() {
             dirty |= self.sync_selection(r_state.selected);
         }
+        dirty |= self.refresh_names();
         // Volumes: mirror card values into the state and note changes
         let mut volume_dirty = false;
         for c in self.cards.iter() {
@@ -847,5 +936,52 @@ mod tests {
         // Contrast helper picks black on light colours, white on dark
         assert_eq!(contrast_text([0xf2, 0xf4, 0xf7, 0xff]), TEXT_ON_ACCENT);
         assert_eq!(contrast_text([0x10, 0x12, 0x16, 0xff]), TEXT);
+    }
+
+    #[test]
+    fn strip_refreshes_card_names_when_the_editor_saves() {
+        use pedal_state::{Board, Plugin, SwitchAssignment, SwitchSlot};
+        let dir = std::env::temp_dir().join(format!("qzn3t-names-refresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("boards")).unwrap();
+        std::fs::write(dir.join("pedal.cfg"), "j LV2 1 pedal_1\nj LV2 2 pedal_2\n").unwrap();
+        let state = PedalState { selected: Some(1), choices: vec![(1, 0.5), (2, 0.5)] };
+        let (osc, _rx, _) = temp_osc();
+        let theme = Theme::new(1280, 640);
+        let l = crate::layout(1280, 640, 2);
+        let mut cards = Vec::new();
+        for (i, (slot, volume)) in state.choices.iter().enumerate() {
+            let ch = Rc::new(EffectChannel::new(osc.clone(), *volume, *slot));
+            cards.push(EffectCard::new(l.cards[i], &theme, format!("Effect {slot}"), None, ch));
+        }
+        let mut strip = EffectStrip::new(l.body, state.clone(), cards, dir.clone());
+        assert_eq!(strip.cards()[0].name, "Effect 1");
+        // The editor saves a board "Fuzz" assigned to switch 1 with a colour
+        let board = Board {
+            version: 1,
+            name: "Fuzz".into(),
+            colour: Some("#e55353".into()),
+            plugins: vec![Plugin { uri: "http://x/a".into(), params: Default::default() }],
+            pipes: vec![],
+        };
+        pedal_state::save_board(&board, &dir).unwrap();
+        pedal_state::save_assignment(
+            &SwitchAssignment {
+                version: 1,
+                slots: vec![
+                    SwitchSlot { slot: 1, board: Some("Fuzz".into()) },
+                    SwitchSlot { slot: 2, board: None },
+                ],
+            },
+            &dir,
+        )
+        .unwrap();
+        // Wait past the throttle and poll: the card picks up the new name
+        strip.last_names_check = None;
+        strip.poll_for_test();
+        assert_eq!(strip.cards()[0].name, "Fuzz");
+        assert_eq!(strip.cards()[0].accent, Some([0xe5, 0x53, 0x53, 0xff]));
+        assert_eq!(strip.cards()[1].name, "Effect 2");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

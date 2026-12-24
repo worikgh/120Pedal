@@ -78,10 +78,10 @@ mod tests {
     fn test_send_osc_master() -> Result<(), Box<dyn Error>> {
         let (rx, addr) = receiver()?;
         let osc_sender = OscSender::new("127.0.0.1:0", &addr.to_string())?;
-        osc_sender.send("/M/{}", 0.0)?;
+        osc_sender.send("/M/0", 0.0)?;
         match receive(&rx)? {
             OscPacket::Message(m) => {
-                assert_eq!(m.addr, "/M/{}");
+                assert_eq!(m.addr, "/M/0");
                 assert_eq!(m.args, vec![OscType::Float(0.0)]);
             }
             other => panic!("unexpected packet {other:?}"),

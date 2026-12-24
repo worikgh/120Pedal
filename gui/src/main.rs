@@ -269,6 +269,12 @@ struct CmdArgs {
 
     #[arg(
         long,
+        help = "With --screenshot: open the Settings overlay"
+    )]
+    pub settings_open: bool,
+
+    #[arg(
+        long,
         help = "Pedalboard directory the Web overlay reads (default: $MOD_UI_PEDALBOARDS_DIR or /var/modep/pedalboards)"
     )]
     pub mod_ui_pedalboards: Option<PathBuf>,
@@ -623,6 +629,9 @@ fn inner_main() -> Result<(), Box<dyn Error>> {
     main_button.editor_enabled = !args.mod_ui;
     main_button.web_flag = Some(web_active_flag.clone());
     main_button.live_request = Some(web_live_flag.clone());
+    let live_epoch = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    main_button.live_epoch = Some(live_epoch.clone());
+    let pedal_state_for_levels = pedal_state.clone();
     if !main_button.run_command() {
         show_error_and_exit(
             Some(&mut canvas),
@@ -657,8 +666,8 @@ fn inner_main() -> Result<(), Box<dyn Error>> {
     };
     let osc = Arc::new(osc);
 
-    // Settings (master volume, tuner on/off, restart MIDI driver) live
-    // in `PEDALS/.settings`; the tuner detector follows the tuner switch.
+    // Settings (master volume, tuner on/off, hotspot, restart MIDI driver)
+    // live in `PEDALS/.settings`; the tuner detector follows the tuner switch.
     let tuner_control = Arc::new(Mutex::new(TunerControl { enabled: true }));
     let restart_script = pedals_path
         .parent()
@@ -670,6 +679,11 @@ fn inner_main() -> Result<(), Box<dyn Error>> {
         restart_script.to_string_lossy().into_owned(),
         tuner_control.clone(),
     )));
+    // Re-apply the saved hotspot setting (starts the `120Pedal` access
+    // point in the background when `.settings` says it should be on)
+    if let Ok(mut st) = settings_state.lock() {
+        st.apply_saved_hotspot();
+    }
     let settings_button = SettingsButton::new(lay.settings, settings_state.clone());
 
     // Tuner state is shared between the compact read-out and the
@@ -808,6 +822,9 @@ fn inner_main() -> Result<(), Box<dyn Error>> {
         if args.tuner_open {
             tuner_state.lock().unwrap().set_overlay(true);
         }
+        if args.settings_open {
+            settings_state.lock().unwrap().set_open(true);
+        }
         for click in &args.click {
             let (x, y) = parse_point(click)?;
             scene.tap(x, y);
@@ -838,6 +855,14 @@ fn inner_main() -> Result<(), Box<dyn Error>> {
     // redrawing at 60 fps, which keeps a Raspberry Pi free for audio.
     const IDLE_WAIT_MS: u32 = 100;
     let mut needs_paint = false;
+    // The mixer levels are re-sent when a mode switch back to Live finishes
+    // (the mode command restarts `qzn3t_mixer`, which then runs from its
+    // defaults until the GUI pushes its faders and master volume again)
+    let mut last_live_epoch = 0u32;
+    // Audition (edit bus, mixer input 9) follows the selected switch's
+    // volume fader so a board heard while editing is as loud as it is on the
+    // pedal.  `last_bus_level` is the value last sent as OSC `/v/9`.
+    let mut last_bus_level: Option<f32> = None;
     loop {
         // Wait for input while idle unless a repaint is already due
         if !needs_paint {
@@ -859,6 +884,27 @@ fn inner_main() -> Result<(), Box<dyn Error>> {
             Err(_) => false,
         };
         let changed = scene.update(&mut canvas);
+        let epoch = live_epoch.load(std::sync::atomic::Ordering::SeqCst);
+        if epoch != last_live_epoch {
+            last_live_epoch = epoch;
+            resend_mixer_levels(&osc, &pedals_path, &settings_state, &pedal_state_for_levels);
+        }
+        // Keep the edit-bus (audition) level at the selected switch's fader
+        // volume
+        {
+            let st = pedal_state::read_state(&pedals_path)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| pedal_state_for_levels.clone());
+            let bus_level = st
+                .selected
+                .and_then(|sel| st.choices.iter().find(|(slot, _)| *slot == sel).map(|(_, v)| *v))
+                .unwrap_or(0.5);
+            if last_bus_level != Some(bus_level) {
+                last_bus_level = Some(bus_level);
+                send_f32_osc(&osc, &format!("/v/9"), bus_level);
+            }
+        }
         if needs_paint || changed || health_changed {
             // The strip paints the body background; the bar area keeps the
             // cleared colour.
@@ -871,6 +917,28 @@ fn inner_main() -> Result<(), Box<dyn Error>> {
         }
     }
     Ok(())
+}
+
+/// Push the current per-channel volumes (`.state`) and master volume
+/// (`.settings`) to a freshly (re)started mixer
+fn resend_mixer_levels(
+    osc: &Arc<OscSender>,
+    pedals_path: &Path,
+    settings_state: &Arc<Mutex<SettingsState>>,
+    fallback: &pedal_state::PedalState,
+) {
+    let state = pedal_state::read_state(pedals_path)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| fallback.clone());
+    for (slot, volume) in &state.choices {
+        send_f32_osc(osc, &format!("/v/{slot}"), *volume);
+    }
+    let master = settings_state
+        .lock()
+        .map(|s| s.settings.master)
+        .unwrap_or(1.0);
+    send_f32_osc(osc, &format!("/M/{master}"), master);
 }
 
 fn main() {

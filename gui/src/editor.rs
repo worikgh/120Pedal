@@ -914,7 +914,8 @@ impl EditorOverlay {
         let panel = RectF::new(b.center_x() - w / 2.0, b.center_y() - h / 2.0, w, h);
         let inner = panel.inset(20.0);
         let (title, rest) = inner.split_top(52.0);
-        let (buttons, _) = rest.split_bottom(64.0);
+        let _ = title;
+        let (_, buttons) = rest.split_bottom(64.0);
         (panel, buttons)
     }
 
@@ -989,16 +990,24 @@ impl EditorOverlay {
 }
 
 /// On-screen keyboard geometry and buttons for a text prompt
+///
+/// Layout: three rows of ten keys (`A..T`, `U..Z`, `0..3`, and the start of
+/// the digit row) — the characters are laid out 10 per row for the first
+/// three rows (30 keys: A-Z, 0-3) and the fourth row holds the remaining
+/// digits 4-9, a wide space bar and a backspace key.
 #[allow(clippy::type_complexity)]
 fn prompt_keys(panel: &(RectF, RectF), theme: &Theme) -> (Vec<(char, RectF)>, (RectF, RectF)) {
     let (p, buttons) = panel;
     let inner = p.inset(20.0);
     let (_, rest) = inner.split_top(52.0);
-    let (field, rest) = rest.split_top(theme.px(48.0));
-    let _ = field;
-    // Keyboard occupies the remaining space above the buttons: 4 rows of
-    // 10 keys (A-Z, 0-9, space) + backspace
-    let kb = RectF::new(rest.x, rest.y + theme.px(8.0), rest.w, (buttons.y - rest.y - theme.px(16.0)).max(0.0));
+    let (_field, rest) = rest.split_top(theme.px(48.0));
+    // Keyboard occupies the remaining space above the buttons
+    let kb = RectF::new(
+        rest.x,
+        rest.y + theme.px(8.0),
+        rest.w,
+        (buttons.y - rest.y - theme.px(16.0)).max(0.0),
+    );
     let rows = 4usize;
     let cols = 10usize;
     let gap = theme.px(4.0);
@@ -1006,12 +1015,10 @@ fn prompt_keys(panel: &(RectF, RectF), theme: &Theme) -> (Vec<(char, RectF)>, (R
     let kh = (kb.h - gap * (rows as f32 - 1.0)) / rows as f32;
     let chars: Vec<char> = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".chars().collect();
     let mut keys = Vec::new();
-    for (i, c) in chars.iter().enumerate() {
+    // The first three rows: 30 characters (A-Z and 0-3)
+    for (i, c) in chars.iter().take(rows * cols - cols).enumerate() {
         let row = i / cols;
         let col = i % cols;
-        if row >= rows {
-            break;
-        }
         let r = RectF::new(
             kb.x + col as f32 * (kw + gap),
             kb.y + row as f32 * (kh + gap),
@@ -1020,13 +1027,35 @@ fn prompt_keys(panel: &(RectF, RectF), theme: &Theme) -> (Vec<(char, RectF)>, (R
         );
         keys.push((*c, r));
     }
-    // Space and backspace fill the last row
+    // The last row: the remaining digits (4-9), the space bar and backspace
     let last_row_y = kb.y + (rows as f32 - 1.0) * (kh + gap);
-    let space_w = (kb.w - gap) * 0.62;
-    keys.push((' ', RectF::new(kb.x, last_row_y, space_w, kh)));
-    keys.push(('\u{8}', RectF::new(kb.x + space_w + gap, last_row_y, kb.w - space_w - gap, kh)));
+    let mut col = 0usize;
+    for c in chars.iter().skip(rows * cols - cols) {
+        let r = RectF::new(
+            kb.x + col as f32 * (kw + gap),
+            last_row_y,
+            kw,
+            kh,
+        );
+        keys.push((*c, r));
+        col += 1;
+    }
+    let remaining = cols.saturating_sub(col);
+    let space_cols = remaining.saturating_sub(1).max(1);
+    let space_w = space_cols as f32 * kw + (space_cols as f32 - 1.0) * gap;
+    keys.push((' ', RectF::new(kb.x + col as f32 * (kw + gap), last_row_y, space_w, kh)));
+    col += space_cols;
+    let bs_w = (kb.right() - (kb.x + col as f32 * (kw + gap))).max(kw);
+    keys.push(('\u{8}', RectF::new(kb.x + col as f32 * (kw + gap), last_row_y, bs_w, kh)));
+    // OK on the left, CANCEL on the right of the button row
     let (ok, cancel) = buttons.split_left(buttons.w / 2.0 - theme.px(6.0));
-    (keys, (ok.inset_xy(theme.px(4.0), theme.px(4.0)), cancel.inset_xy(theme.px(4.0), theme.px(4.0))))
+    (
+        keys,
+        (
+            ok.inset_xy(theme.px(4.0), theme.px(4.0)),
+            cancel.inset_xy(theme.px(4.0), theme.px(4.0)),
+        ),
+    )
 }
 
 /// A small button look: fill + rounded border + centred label
@@ -1160,16 +1189,20 @@ impl Widget for EditorOverlay {
             Screen::PickColour { board } => format!("COLOUR OF {board}"),
         };
         canvas.text(&title_text, title, title_font, theme.font_heading(), TEXT, Align::Center, VAlign::Middle);
+        // Unsaved-changes badge: next to the title, so a dirty draft is
+        // visible while editing (SAVE is also filled in when there is
+        // something to save)
+        if self.state.dirty() {
+            let w = theme.px(110.0);
+            let pill = RectF::new(title.right() - w, title.y + theme.px(6.0), w, title.h - theme.px(12.0));
+            canvas.fill_rounded(pill, theme.radius(), WARN);
+            canvas.text("● UNSAVED", pill, FONT_SANS_BOLD, theme.font_small(), TEXT_ON_ACCENT, Align::Center, VAlign::Middle);
+        }
         // status pill
         if let EditorStatus::Busy = self.state.status {
             let pill = RectF::new(title.right() - theme.px(150.0), title.y + theme.px(6.0), theme.px(140.0), title.h - theme.px(12.0));
             canvas.fill_rounded(pill, theme.radius(), BUTTON_PRESSED);
             canvas.text("APPLYING…", pill, FONT_SANS_BOLD, theme.font_small(), TEXT, Align::Center, VAlign::Middle);
-        } else if let Some(msg) = self.state.toast_text() {
-            let text = msg.to_string();
-            let pill = RectF::new(title.x, title.bottom() - theme.px(2.0), title.w, theme.px(24.0));
-            canvas.fill_rounded(RectF::new(pill.x + theme.px(8.0), pill.y, pill.w - theme.px(16.0), pill.h), 6.0, PANEL);
-            canvas.text(&text, pill, FONT_SANS_BOLD, theme.font_small(), if self.state.last_error.is_some() { WARN } else { TEXT }, Align::Center, VAlign::Middle);
         }
         // ---- screens ----
         match self.screen.clone() {
@@ -1180,6 +1213,21 @@ impl Widget for EditorOverlay {
             Screen::Prompt { .. } => self.paint_prompt(canvas),
             Screen::PickBoard { slot } => self.paint_pick_board(canvas, slot),
             Screen::PickColour { board } => self.paint_pick_colour(canvas, &board),
+        }
+        // Toast: drawn over the screen, just below the top bar (the screen
+        // body would cover it if it were drawn with the top bar)
+        if let Some(msg) = self.state.toast_text() {
+            let text = msg.to_string();
+            let w = theme.px(520.0).min(b.w - theme.px(40.0));
+            let pill = RectF::new(
+                (b.center_x() - w / 2.0).round(),
+                top.bottom() + theme.px(8.0),
+                w,
+                theme.px(34.0),
+            );
+            let colour = if self.state.last_error.is_some() { WARN } else { GOOD };
+            canvas.fill_rounded(pill, theme.radius() * 0.8, colour);
+            canvas.text(&text, pill, FONT_SANS_BOLD, theme.font_small(), TEXT_ON_ACCENT, Align::Center, VAlign::Middle);
         }
     }
 }
@@ -1768,6 +1816,37 @@ mod tests {
         let names = names_from_boards(&a, &boards);
         assert_eq!(names[&1].name, "A");
         assert!(!names.contains_key(&2));
+    }
+
+    #[test]
+    fn prompt_buttons_are_the_bottom_row_and_keys_fit() {
+        let dir = temp_dir("promptgeom");
+        let state = EditorState::load(&dir, "127.0.0.1:1");
+        let ov = EditorOverlay::new(RectF::new(0.0, 0.0, 1280.0, 640.0), state);
+        let theme = Theme::new(1280, 640);
+        let (panel, buttons) = ov.prompt_panel();
+        // The buttons are the bottom 64 px of the panel's inner area, not
+        // the area above them
+        assert!(buttons.bottom() <= panel.bottom());
+        assert!(buttons.y > panel.center_y(), "buttons at the bottom: {buttons:?}");
+        assert!(buttons.h <= 64.0, "{buttons:?}");
+        let (keys, (ok, cancel)) = prompt_keys(&(panel, buttons), &theme);
+        // All keys have a positive height and are inside the keyboard area
+        assert!(keys.len() >= 38, "{}", keys.len());
+        for (c, r) in &keys {
+            assert!(r.h > 10.0, "key {c:?} has height {}: {r:?}", r.h);
+            assert!(r.x >= panel.x && r.right() <= panel.right() + 1.0, "key {c:?}: {r:?}");
+        }
+        // Digits 4-9 and the space bar exist and do not overlap
+        for c in ['4', '5', '6', '7', '8', '9', ' '] {
+            assert!(keys.iter().any(|(k, _)| *k == c), "missing key {c:?}");
+        }
+        // OK and CANCEL are inside the button row
+        for r in [ok, cancel] {
+            assert!(r.y >= buttons.y && r.bottom() <= buttons.bottom() + 0.5, "{r:?}");
+            assert!(r.h > 30.0, "{r:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -62,17 +62,51 @@ file current when behaviour changes.)
   screenshots/tests.  `gui/qzn3t_mod_ui.sh` accepts `true|false|web`.
 - `lv2-sets/` — CLI: `check`, `emit`, `write`, `import <ttl> [--name N]
   [--slot S]`, `emit-pedal-cfg`, `ls`.
+- `jack_midi` reads the slot named by `.state.selected` at start-up and
+  connects that pedal's pipes (`run_from(... initial)`), so audio is routed
+  after a (re)start without a foot-switch press.  (`midi_driver && cargo test`
+  has 3 pre-existing path-dependent failures in `make_table`/`load_configuration`.)
 - `qzn3t_mixer_8_1.pd` + `qzn3t_mixer_8_1_internal.pd` — mixer with inputs
-  1..8 (switch channels, OSC `/v/N`) and input **9 = edit bus** (fixed gain 1,
-  no OSC).  `examples/qzn3t` starts it with `-inchannels 9` *before*
+  1..8 (switch channels, OSC `/v/N <value>` sets gain = value²) and input
+  **9 = edit bus** (same `value²` gain via OSC `/v/9`, sent by the GUI as
+  the selected switch's fader volume so auditioning is as loud as the pedal
+  on the main screen).  The OSC volume path works by storing the value from
+  `list split 1`'s right outlet in a `[f]` (object 99) and, when `sel`
+  matches the channel, banging a per-channel `[f]` (objects 100..108) whose
+  output feeds `s $0-vK` — before, the value was dropped (only the channel
+  number was sent) and `/v/N` did nothing.  The main fader gain is value²
+  (0.5 → 0.25); audition used to be unity, hence 4× too loud.  `examples/qzn3t` starts it with `-inchannels 9` *before*
   `cfgEffects` so the bus channel exists.
 - `plans/local-lv2-editor-plan.md` — the design record (D1–D7, phases,
   manual test checklist).  Status line says implemented; Pi pass pending.
 - `PEDALS/` is git-ignored (runtime).  On this Pi it holds `boards/` (starter:
   Overdrive, Overdrive Delay, Delay), `switches.json` (1 Overdrive, 2 Overdrive
-  Delay, 3 Delay, 4 Overdrive), `.state` (`selected: 1`), `.settings`, and the
+  Delay, 3 Delay, 4 Overdrive), `.state` (`selected: 1`), `.settings`
+  (master, tuner, brightness, `hotspot`, `hotspot_password`), and the
   `cfgEffects` outputs.  `cfgEffects` skips `boards/` and `switches.json` when
   cleaning.
+
+## Settings overlay (`gui/src/settings.rs`)
+
+- Master volume, brightness (sysfs backlight), tuner toggle, **Hotspot** toggle
+  + password, restart MIDI driver, Close.  Settings persist in
+  `PEDALS/.settings` (JSON; written 0600 since it holds the hotspot password;
+  keys: `master`, `tuner_enabled`, `brightness`, `hotspot`,
+  `hotspot_password`).
+- Hotspot: SSID is fixed `120Pedal` (`HOTSPOT_SSID`); the WPA2 passphrase is
+  `hotspot_password` (8..=63 printable chars, default `120pedal`).  Turning
+  it on/off runs on a worker thread (`SettingsState::set_hotspot` →
+  `hotspot_command`): `sudo -n nmcli connection modify|add` the NetworkManager
+  profile named `120Pedal` (`802-11-wireless.mode ap`, `wlan0`, band bg,
+  `ipv4.method shared`) then `sudo -n nmcli -w 30 connection up 120Pedal`;
+  off is `sudo -n nmcli -w 30 connection down 120Pedal`.  The toggle reverts
+  and `hotspot_error`/`hotspot_ok=false` is shown when nmcli fails.  On
+  start-up `apply_saved_hotspot()` re-applies `"hotspot":true`.
+  `$QZN3T_NMCLI` overrides the nmcli binary (tests use a fake script; the
+  real command is wrapped in `sudo -n` by `SettingsState::run_nmcli`).
+- Tap the password line → on-screen keyboard (`password_buf`,
+  `PasswordKeyboard`); OK saves via `set_hotspot_password` and restarts the
+  AP when it is on.
 
 ## Running / restarting on the Pi
 
@@ -80,9 +114,14 @@ file current when behaviour changes.)
   it runs `gui/qzn3t_mod_ui.sh true` → `examples/qzn3t`: stops the systemd
   `modep-mod-host`, kills `mod-host` and `pd`, starts `mod-host -p 5555`
   (from `~/mod-host`, i.e. the repo's `mod-host/`), starts the 9-input mixer,
-  runs `cfgEffects midi_driver/examples/pedal.cfg`, starts `examples/sinco_pedal`
-  (read_midi | translate_midi | jack_midi).  The systemd `modep-mod-host`
-  service (port 5555, `-n`) must not be running at the same time.
+  runs the generator when `PEDALS/boards/` + `PEDALS/switches.json` exist
+  (`lv2-sets write` → `Initialise`, `pedal_<N>`, `.names`, `PEDALS/pedal.cfg`;
+  then `cfgEffects --generated` applies those files) and only falls back to
+  `cfgEffects midi_driver/examples/pedal.cfg` (mod-ui boards) when they do
+  not; then starts `examples/sinco_pedal` (read_midi | translate_midi |
+  jack_midi — `jack_midi` reads `PEDALS/pedal.cfg` when present).  The
+  systemd `modep-mod-host` service (port 5555, `-n`) must not be running at
+  the same time.
 - Rebuild first: `cd gui && cargo build --release` (also rebuilds the
   `lv2-catalogue` helper).  Debug stack: `cd gui && cargo build` then
   `gui/target/debug/qzn3t-gui`.
@@ -119,29 +158,46 @@ file current when behaviour changes.)
   reverts to `last_committed` (or saved), status `Failed(msg)`, toast
   "Edit failed: …".  Host unreachable → `Unavailable`, toast "mod-host
   unavailable".
+- Live cards' names/colours come from `PEDALS/switches.json` + `boards/`
+  (else `.names`); `EffectStrip::refresh_names` re-reads them (500 ms
+  throttle, mtime signature of `switches.json`, `.names`, `boards/` and its
+  `*.json`) so a board created/assigned/recoloured in the editor shows on
+  the main screen after SAVE without restarting the GUI.
 - Instance numbers: unchanged plugin at the same (slot, index) keeps its old
   instance number; a changed/new plugin takes its slot's historical number
   `(slot-1)*8+1+i` only if no old instance holds it, otherwise a fresh number
   above the highest old one (adds happen before removes).
-- `selected_slot` is read from `.state` at load; the editor does not watch
-  `.state` afterwards (if the foot switch is pressed while the editor is open,
-  a new `set_selected_slot` may be needed — a known gap to consider).
+- `selected_slot` is read from `.state` at load and `EditorState::poll`
+  also polls `.state` (every 250 ms): a foot-switch change made by
+  `jack_midi` is adopted (`adopt_selected_slot`) without sending host ops,
+  so the editor's selected route stays in step with the host (otherwise
+  structure edits fail with `resp -206`).
 - `SAVE` writes `boards/*.json`, `switches.json`, and regenerates `Initialise`,
-  `pedal_<N>`, `.names`.  `BACK` on Pedals with dirty draft asks
+  `pedal_<N>`, `.names`, `pedal.cfg`.  `save_board` overwrites the file that
+  already holds the board (matched by the `name` inside the JSON), not by a
+  sanitised file stem — `"Overdrive Delay.json"` (space) is not duplicated as
+  `Overdrive_Delay.json`.  `BACK` on Pedals with dirty draft asks
   Save / Discard / Cancel; closing takes the edit bus off and discards.
   `UNDO` is one step (the committed draft before the last change).
+- Unsaved changes: the top bar shows a **● UNSAVED** pill while the draft is
+  dirty (SAVE is filled green); after SAVE a "Saved" toast appears below the
+  top bar (toasts are drawn over the screen, after the screen paint).
+- Prompt dialogs: `prompt_panel()` returns `(panel, buttons)` with the buttons
+  being the **bottom** 64 px (`rest.split_bottom(64)` → `(rest, bottom)` —
+  the destructuring order is easy to get wrong); `prompt_keys` lays out
+  A-Z, 0-3 in 3 rows of 10 and 4-9 + space + backspace in the last row.
 - Known state / things to debug:
-  - The **start-up path still runs `cfgEffects`** from mod-ui boards
-    (`/var/modep/pedalboards/pedal_N.pedalboard`); it does not yet use
-    `switches.json` + `boards/` (`lv2-sets write`).  So on a fresh start
-    mod-host's instance numbers come from `cfgEffects` (slot 2 is the mono
-    `chorus` in `pedal.cfg`), while the editor's committed state assumes
-    `initial_host_state` from the generator (slot 2 = Overdrive Delay on
-    instances 9..12).  Until start-up uses the generator, the first
-    structure edit from the editor renumbers/loads things; the editor's
-    "selected slot" route bookkeeping may disagree with jack_midi's actual
-    connections.  **This is the first thing to fix or to be aware of while
-    debugging.**
+  - **Start-up now uses the generator** when `boards/` + `switches.json`
+    exist: `examples/qzn3t` runs `lv2-sets write` then `cfgEffects
+    --generated`, so mod-host's instances and routes match the editor's
+    `initial_host_state` (slot 1 = 1..2, slot 2 = 9..12, slot 3 = 17..18,
+    slot 4 = 25..26).  Before this the mod-ui-board `cfgEffects` path left
+    the editor's committed state out of step and the first structure edit
+    (e.g. ASSIGN a board) failed with `resp -205`.  In the fallback
+    (no `boards/`) the old mismatch still applies.
+  - `PEDALS/chorus` (mono effect) is no longer used once the generator runs
+    (slot 2 is the "Overdrive Delay" board); `cfgEffects --generated` keeps
+    whatever files are in `PEDALS/`, so delete a stale `chorus` by hand.
   - `editor.rs` press coordinates and paint coordinates must stay in sync
     (helpers `pedal_rows`, `pedals_list`, `board_list`, `control_rows`,
     `browse_rows`, `browse_search`).  The overlay's pointer hit test is the
@@ -154,7 +210,13 @@ file current when behaviour changes.)
     "Scanning plugins…"; a failed scan shows its message (`Empty`).
   - Sounds: `qzn3t_mixer` is started with 9 inputs by `examples/qzn3t`; the
     old 4-input patch (`qzn3t_mixer_4_1.pd`) does not have `input_9` and
-    audition fails with `resp -205`.
+    audition fails with `resp -205`.  The internal patch must keep
+    `#X connect 15 0 13 0;` (`msg 1` → `s $0-Master`): without it the master
+    gain is 0 until an OSC `/M/...` arrives and the whole mixer is silent.
+    The GUI sends `/M/<value>` (not the literal `/M/{}`).
+  - After a mode switch back to LIVE the mixer is restarted by
+    `examples/qzn3t`; `ModeToggle::live_epoch` increments and the GUI re-sends
+    the `.state` channel volumes and the master volume (`resend_mixer_levels`).
 
 ## Tests
 

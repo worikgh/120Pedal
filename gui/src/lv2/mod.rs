@@ -91,10 +91,14 @@ pub struct EditorState {
     pub rescan_requested: bool,
     /// Live parameter values already sent to the host, to rate-limit drags
     last_param_send: RefCell<Option<(u16, String, Instant)>>,
+    /// Last time `.state` was checked for a foot-switch selection change
+    last_state_check: Option<Instant>,
 }
 
 /// Minimum interval between live `param_set` messages during a drag
 pub const PARAM_SEND_INTERVAL: Duration = Duration::from_millis(30);
+/// How often the editor checks `.state` for a foot-switch selection change
+pub const STATE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 impl EditorState {
     /// Build from disk (`boards/`, `switches.json`, `.state`) and start
@@ -145,6 +149,7 @@ impl EditorState {
             last_error: None,
             rescan_requested: false,
             last_param_send: RefCell::new(None),
+            last_state_check: None,
         };
         state.catalogue.ensure_loaded(false);
         state
@@ -296,7 +301,7 @@ impl EditorState {
 
     /// Poll background work; true when something changed for the UI
     pub fn poll(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = self.poll_state_selection();
         if self.catalogue.poll() {
             changed = true;
         }
@@ -505,6 +510,56 @@ impl EditorState {
         }
         self.selected_slot = slot;
         self.transact(None);
+    }
+
+    /// Poll `PEDALS/.state` (at most every `STATE_POLL_INTERVAL`) for a change
+    /// of the selected switch made by the foot controller: `jack_midi`
+    /// rewired the host route when the switch was pressed, so the editor's
+    /// bookkeeping (`selected_slot`, the selected route) is updated to match
+    /// *without* sending any commands to the host.  Without this the editor
+    /// plans against a stale route and structure edits fail (`resp -206`).
+    /// Returns true when the selection changed.
+    pub fn poll_state_selection(&mut self) -> bool {
+        let due = self
+            .last_state_check
+            .is_none_or(|t| t.elapsed() >= STATE_POLL_INTERVAL);
+        if !due || self.tx_rx.is_some() {
+            return false;
+        }
+        self.last_state_check = Some(Instant::now());
+        let Some(slot) = pedal_state::load_state(&self.pedals_dir)
+            .ok()
+            .flatten()
+            .and_then(|s| s.selected)
+        else {
+            return false;
+        };
+        if self.selected_slot == Some(slot) {
+            return false;
+        }
+        self.adopt_selected_slot(Some(slot));
+        true
+    }
+
+    /// Adopt a new selected slot as already applied on the host (jack_midi
+    /// connected the slot's route when the foot switch was pressed)
+    pub fn adopt_selected_slot(&mut self, slot: Option<u8>) {
+        self.selected_slot = slot;
+        if self.tx_rx.is_some() {
+            // An in-flight transaction will settle the state; the next
+            // poll sees the slot again
+            return;
+        }
+        let old = self.committed.clone();
+        let (target, _) = plan::target_state(
+            &self.assignment,
+            &self.boards,
+            slot,
+            self.edit_bus.as_deref(),
+            &old,
+        );
+        self.committed.selected_slot = target.selected_slot;
+        self.committed.selected_route = target.selected_route;
     }
 
     /// Add a plugin URI to the end of a board (defaults from the catalogue)
@@ -1047,6 +1102,52 @@ mod tests {
         let log = host.log.lock().unwrap().clone();
         assert!(log.contains(&format!("remove {solo_inst}")), "{log:?}");
         assert!(!log.contains(&"remove 1".to_string()), "{log:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn foot_switch_selection_change_is_adopted_without_host_ops() {
+        let dir = temp_pedals("statewatch");
+        let host = fake_host(None);
+        let mut ed = setup(
+            &dir,
+            &host.addr,
+            &[simple_board("A", &["http://x/a"]), simple_board("B", &["http://x/b"])],
+            &[(1, "A"), (2, "B")],
+        );
+        ed.set_selected_slot(Some(1));
+        wait_idle(&mut ed);
+        let route1 = ed.committed.selected_route.clone();
+        assert!(route1.iter().any(|(_, to)| to == "qzn3t_mixer:input_1"), "{route1:?}");
+        // The foot controller presses switch 2: jack_midi writes .state and
+        // rewires the host itself
+        pedal_state::write_state(
+            &pedal_state::PedalState {
+                selected: Some(2),
+                choices: vec![(1, 0.5), (2, 0.5)],
+            },
+            &dir,
+        )
+        .unwrap();
+        host.log.lock().unwrap().clear();
+        // Let the poll interval pass
+        std::thread::sleep(STATE_POLL_INTERVAL + Duration::from_millis(30));
+        assert!(ed.poll());
+        assert_eq!(ed.selected_slot, Some(2));
+        assert!(
+            ed.committed.selected_route.iter().any(|(_, to)| to == "qzn3t_mixer:input_2"),
+            "{:?}",
+            ed.committed.selected_route
+        );
+        assert!(host.log.lock().unwrap().is_empty(), "no host ops for a foot-switch change");
+        // A structure edit now plans against the new selected slot: assigning
+        // A to switch 2 rewires the slot-2 route (not slot 1)
+        host.log.lock().unwrap().clear();
+        ed.assign(2, Some("A"));
+        wait_idle(&mut ed);
+        let log = host.log.lock().unwrap().clone();
+        assert!(log.iter().any(|m| m.ends_with("qzn3t_mixer:input_2")), "{log:?}");
+        assert!(!log.iter().any(|m| m.ends_with("qzn3t_mixer:input_1")), "{log:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

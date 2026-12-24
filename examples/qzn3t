@@ -60,7 +60,25 @@ PARENTDIR=$(CDPATH='' cd -- "${THISDIR}/.." && pwd -P)
 CFGDIR="${PARENTDIR}/midi_driver/examples"
 JACK_CFG="${CFGDIR}/pedal.cfg" ## The set of Jack pipes
 
-./cfgEffects ${JACK_CFG} || { echo "Error examples/qzn3t: cfgEffects failed"; exit 1; }
+# The local editor's model (`PEDALS/boards/*.json` + `PEDALS/switches.json`)
+# is the source of truth when it exists: generate `Initialise`, `pedal_<N>`,
+# `.names` and `pedal.cfg` from it (`lv2-sets write`) and apply those files
+# (`cfgEffects --generated`).  The editor's committed host state assumes
+# exactly this numbering; generating from the mod-ui boards instead (the old
+# `cfgEffects <cfg>` path) leaves the editor out of step with the host.
+PEDAL_DIR="${PARENTDIR}/PEDALS"
+if [ -d "${PEDAL_DIR}/boards" ] && [ -f "${PEDAL_DIR}/switches.json" ]; then
+    LV2_SETS="${PARENTDIR}/lv2-sets/target/release/lv2-sets"
+    if [ ! -x "${LV2_SETS}" ] || [ "${PARENTDIR}/lv2-sets/src/main.rs" -nt "${LV2_SETS}" ]; then
+        ( cd "${PARENTDIR}/lv2-sets" && cargo build --release ) || {
+            echo "Error examples/qzn3t: lv2-sets build failed"; exit 1; }
+    fi
+    "${LV2_SETS}" write --pedals-dir "${PEDAL_DIR}" || {
+        echo "Error examples/qzn3t: lv2-sets write failed"; exit 1; }
+    ./cfgEffects --generated || { echo "Error examples/qzn3t: cfgEffects --generated failed"; exit 1; }
+else
+    ./cfgEffects ${JACK_CFG} || { echo "Error examples/qzn3t: cfgEffects failed"; exit 1; }
+fi
 
 ./examples/sinco_pedal || { echo "Error examples/qzn3t: sinco_pedal failed"; exit 1; }
 

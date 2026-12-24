@@ -738,7 +738,24 @@ pub fn save_board(board: &Board, pedal_dir: &Path) -> Result<PathBuf, StateError
     }
     let dir = boards_dir(pedal_dir);
     fs::create_dir_all(&dir).map_err(|e| StateError::Io(dir.clone(), e.to_string()))?;
-    let path = dir.join(format!("{}.json", board_file_stem(&board.name)));
+    // Overwrite the file that already holds this board (by its `name`
+    // field), whatever its file name is: boards may have been written by
+    // hand or by the starter files with a different stem (e.g. a space
+    // instead of `_`).  Writing a second file with the sanitised stem would
+    // leave two files with the same board name and `load_boards` rejects
+    // that.
+    let existing = fs::read_dir(&dir).ok().and_then(|entries| {
+        entries.flatten().find_map(|e| {
+            let path = e.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                return None;
+            }
+            let text = fs::read_to_string(&path).ok()?;
+            let other: Board = serde_json::from_str(&text).ok()?;
+            (other.name == board.name).then_some(path)
+        })
+    });
+    let path = existing.unwrap_or_else(|| dir.join(format!("{}.json", board_file_stem(&board.name))));
     let json = serde_json::to_string_pretty(board)
         .map_err(|e| StateError::Io(path.clone(), e.to_string()))?;
     write_atomic(&path, json.as_bytes()).map_err(|e| StateError::Io(path.clone(), e.to_string()))?;
@@ -1171,10 +1188,35 @@ pub fn write_generated_files(
         let path = pedal_dir.join(format!("pedal_{slot}"));
         write(&path, content.as_bytes())?;
     }
+    // An unassigned switch still needs its `pedal_<slot>` file: `jack_midi`
+    // lists it in `pedal.cfg` and would reject a missing file.  An empty file
+    // routes nothing for that switch (and clears a previous board's pipes).
+    for s in &assignment.slots {
+        if !generated.activations.contains_key(&s.slot) {
+            write(&pedal_dir.join(format!("pedal_{}", s.slot)), b"")?;
+        }
+    }
     let names_json = serde_json::to_string(&generated.names)
         .map_err(|e| StateError::Io(crate::names_path(pedal_dir), e.to_string()))?;
     write(&crate::names_path(pedal_dir), names_json.as_bytes())?;
+    // jack_midi's switch table for the generated files (read from
+    // `PEDALS/pedal.cfg` in preference to `midi_driver/examples/pedal.cfg`)
+    write(
+        &pedal_dir.join("pedal.cfg"),
+        pedal_cfg_text(assignment).as_bytes(),
+    )?;
     Ok(generated)
+}
+
+/// The `pedal.cfg` (jack_midi's switch table) for the generated files: one
+/// `j LV2 <slot> pedal_<slot>` line per switch slot in `assignment` (an empty
+/// slot still gets its entry, pointing at its empty `pedal_<N>` file).
+pub fn pedal_cfg_text(assignment: &SwitchAssignment) -> String {
+    let mut out = String::new();
+    for s in &assignment.slots {
+        let _ = writeln!(out, "j LV2 {} pedal_{}", s.slot, s.slot);
+    }
+    out
 }
 
 /// Print the generated files to `out` in `cfgEffects`' `Initialise` style
@@ -1462,6 +1504,30 @@ mod tests {
     }
 
     #[test]
+    fn save_board_overwrites_a_file_with_a_different_stem() {
+        // A board file written by hand / the starter files with a space in
+        // its name ("Overdrive Delay.json"): saving the same board again
+        // must overwrite that file, not add a sanitised duplicate
+        let dir = temp_dir("stem");
+        fs::create_dir_all(dir.join("boards")).unwrap();
+        let b = board("Overdrive Delay", None, vec![plugin("http://x/a", &[])]);
+        fs::write(
+            dir.join("boards/Overdrive Delay.json"),
+            serde_json::to_string_pretty(&b).unwrap(),
+        )
+        .unwrap();
+        let mut changed = b.clone();
+        changed.plugins.push(plugin("http://x/b", &[]));
+        let path = save_board(&changed, &dir).unwrap();
+        assert_eq!(path, dir.join("boards/Overdrive Delay.json"));
+        assert!(!dir.join("boards/Overdrive_Delay.json").exists());
+        let boards = load_boards(&dir).unwrap();
+        assert_eq!(boards.len(), 1);
+        assert_eq!(boards[0].plugins.len(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn assignment_round_trip_and_missing_file_defaults_to_pedal_slots() {
         let dir = temp_dir("assign");
         let board_dir = dir.join("boards");
@@ -1503,7 +1569,8 @@ mod tests {
             fs::read_to_string(dir.join("pedal_1")).unwrap(),
             "effect_1:out system:playback_1\nsystem:capture_1 effect_1:in\n"
         );
-        assert!(!dir.join("pedal_2").exists());
+        // An unassigned switch still gets an (empty) pedal_<N> file
+        assert_eq!(fs::read_to_string(dir.join("pedal_2")).unwrap(), "");
         let names = crate::load_names(&dir).unwrap().unwrap();
         assert_eq!(names[&1].name, "A");
         assert_eq!(names[&1].colour.as_deref(), Some("#112233"));
@@ -1546,6 +1613,37 @@ mod tests {
             files.activations[&1],
             "effect_4:out system:playback_1\nsystem:capture_1 effect_1:in\n"
         );
+    }
+
+    #[test]
+    fn write_generated_files_writes_an_empty_pedal_file_for_an_empty_switch() {
+        let dir = std::env::temp_dir().join(format!("qzn3t-gen-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("boards")).unwrap();
+        std::fs::write(dir.join("pedal.cfg"), "j LV2 1 pedal_1\nj LV2 2 pedal_2\n").unwrap();
+        let a = SwitchAssignment {
+            version: 1,
+            slots: vec![
+                SwitchSlot { slot: 1, board: Some("A".into()) },
+                SwitchSlot { slot: 2, board: None },
+            ],
+        };
+        let b = Board {
+            version: 1,
+            name: "A".into(),
+            colour: None,
+            plugins: vec![Plugin { uri: "http://x/a".into(), params: Default::default() }],
+            pipes: vec![],
+        };
+        save_board(&b, &dir).unwrap();
+        // Stale content from a previous assignment is replaced by an empty file
+        std::fs::write(dir.join("pedal_2"), "effect_9:out system:playback_1\n").unwrap();
+        write_generated_files(&a, &[b], &dir).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("pedal_2")).unwrap(), "");
+        assert!(std::fs::read_to_string(dir.join("pedal_1")).unwrap().contains("effect_1:in"));
+        let cfg = std::fs::read_to_string(dir.join("pedal.cfg")).unwrap();
+        assert_eq!(cfg, "j LV2 1 pedal_1\nj LV2 2 pedal_2\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

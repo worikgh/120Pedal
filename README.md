@@ -358,11 +358,11 @@ optionally give each slot its own accent colour — create `PEDALS/.names` next 
 
 ### GUI settings (`PEDALS/.settings`)
 
-The settings overlay (the gear button in the top bar) stores two options in
+The settings overlay (the gear button in the top bar) stores its options in
 `PEDALS/.settings`:
 
 ```json
-{"master":0.8,"tuner_enabled":true,"brightness":60}
+{"master":0.8,"tuner_enabled":true,"brightness":60,"hotspot":false,"hotspot_password":"120pedal"}
 ```
 
 - `master` — master volume `0.0`..`1.0`, sent to the mixer as OSC `/M/<value>`.
@@ -373,6 +373,21 @@ The settings overlay (the gear button in the top bar) stores two options in
   on the Pi `panel_backlight@0`, max 31) and re-applied at start-up.  It is never
   allowed below 1% so the screen cannot go completely dark.  Omit it (or delete
   the file) to leave the hardware brightness alone.
+- `hotspot` — `true`/`false`; starts the Wi-Fi access point named **`120Pedal`**
+  via NetworkManager (`nmcli`, run as `sudo -n nmcli …`) and re-applies it at
+  start-up.  The NetworkManager connection profile is called `120Pedal`
+  (`802-11-wireless.mode ap`, `wlan0`, `ipv4.method shared`).
+- `hotspot_password` — the WPA2 passphrase for that access point: 8..=63
+  printable characters.  It defaults to `120pedal`.  Tap the password line in
+  Settings to change it with the on-screen keyboard; changing it while the
+  hotspot is on restarts the access point with the new passphrase.  The SSID
+  is fixed at `120Pedal`.  The `.settings` file is written with mode `0600`
+  because it holds the passphrase.
+
+The hotspot row in Settings has the toggle, `SSID 120Pedal`, and the masked
+password.  If `nmcli` fails the toggle reverts and the error is shown;
+`nmcli` must be installed and the GUI user able to run it as root
+(`sudo -n`, which is the default for the `puppy` user).
 
 The brightness control needs write access to the backlight file.  On Raspberry Pi
 OS the stock udev rule already gives it to the `video` group, so running the GUI as
@@ -402,15 +417,17 @@ warning and uses the defaults (`master` 1.0, tuner on).
 
 *Full-screen tuner overlay: tap the tuner read-out to open, tap anywhere to close.*
 
-- **LIVE / EDIT** — the selected half is filled in its colour, outlined, and the
-  MIDI-driver LED sits beside the LIVE label.  Tapping switches mode (running the
-  `-c` command); the button shows `SWITCHING...` then `SWITCH FAILED` if the command
-  fails, and reverts.
+- **LIVE / EDIT / WEB** — the selected third is filled in its colour, outlined,
+  and the MIDI-driver LED sits beside the LIVE label.  Tapping switches mode
+  (running the `-c` command; EDIT opens the local editor overlay instead);
+  the button shows `SWITCHING...` then `SWITCH FAILED` if the command fails, and
+  reverts.
 - **Tuner read-out** — note, octave and cents while a note is playing; the small dot
   to its right is the MIDI-driver status (filled green = running, red ring with a
   cross = stopped).  Tap the read-out for the full-screen tuner.
 - **Gear** — opens Settings: master volume (`/M/<value>` to the mixer), screen
-  brightness, tuner on/off, and a button to restart the MIDI driver pipeline.
+  brightness, tuner on/off, the **Hotspot** (`120Pedal`) toggle and password,
+  and a button to restart the MIDI driver pipeline.
 - **MUTE** — toggles the mixer mute; the speaker icon is crossed out and the
   button is outlined when muted (`MUTED`).
 - **Effect cards** — header with slot number, name (from `PEDALS/.names`), and an
@@ -453,6 +470,11 @@ the audio is never stopped and `mod-host` is not restarted:
 - The **edit bus** is mixer input 9 (`qzn3t_mixer_8_1.pd`); it never changes
   `.state` or the foot-switch routing.  `--mod-ui` keeps the old
   `qzn3t_mod_ui.sh` path when EDIT is tapped.
+- **Start-up uses these files**: `examples/qzn3t` runs `lv2-sets write`
+  (regenerating `Initialise`, `pedal_<N>`, `.names` and `PEDALS/pedal.cfg`
+  from `boards/` + `switches.json`) and `cfgEffects --generated` applies them,
+  so mod-host's instances match what the editor expects (fallback to the
+  mod-ui boards via `cfgEffects <cfg>` when `boards/` does not exist).
 
 ### The three modes (LIVE / EDIT / WEB)
 
@@ -508,6 +530,11 @@ Checklist after a GUI change (run on the Pi with the touch screen):
 7. **Settings** — master volume moves the mixer level and persists in
    `PEDALS/.settings`; the brightness slider dims/brightens the panel and the
    value survives a restart; tuner off shows `TUNER OFF` everywhere.
+8. **Hotspot** — in Settings tap the **Hotspot** toggle: a Wi-Fi network
+   `120Pedal` appears (password shown masked on the row, default `120pedal`);
+   tap the password line to change it with the on-screen keyboard; turning
+   the toggle off stops the access point; `"hotspot":true` in `.settings`
+   starts it again at GUI start-up.
 
 ## Troubleshooting
 - Ensure Jack is running before starting mod-host

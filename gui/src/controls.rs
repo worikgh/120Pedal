@@ -162,6 +162,10 @@ pub struct ModeToggle {
     /// Set by the Web overlay's LIVE button and polled by the mode toggle's
     /// widget: switch back to Live (runs the mode command, stops mod-ui)
     pub live_request: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Incremented each time a mode command that (re)starts the pedal (Live)
+    /// finishes successfully: the mixer was restarted, so the GUI can re-send
+    /// its volumes and master volume
+    pub live_epoch: Option<Arc<std::sync::atomic::AtomicU32>>,
     /// The mode before the last switch (for failure fallback)
     previous: CommandMode,
 }
@@ -239,6 +243,7 @@ impl ModeToggle {
             editor_enabled: false,
             web_flag: None,
             live_request: None,
+            live_epoch: None,
             previous: mode,
         }
     }
@@ -259,6 +264,11 @@ impl ModeToggle {
                     self.busy = false;
                     if ok {
                         self.feedback = ToggleFeedback::Idle;
+                        if self.mode == CommandMode::LiveMode
+                            && let Some(ep) = &self.live_epoch
+                        {
+                            ep.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
                     } else {
                         eprintln!("Error qzn3t_gui: Mode switch to {:?} failed", self.mode);
                         // Fall back to the previous mode so the label
@@ -318,6 +328,14 @@ impl ModeToggle {
     pub fn command(&self) -> &str {
         &self.command
     }
+
+    /// The current mode (used to notice mode switches, e.g. to re-send the
+    /// mixer levels after a restart)
+    pub fn current_mode(&self) -> CommandMode {
+        self.mode
+    }
+
+
 
     /// Which third of the toggle is under (x, y)
     pub fn part_at(&self, x: f32, y: f32) -> Option<TogglePart> {
@@ -606,7 +624,7 @@ impl Widget for MuteButton {
                 if self.pressed && self.mouse_in {
                     self.muted = !self.muted;
                     let value = if self.muted { 0.0 } else { 1.0 };
-                    crate::send_f32_osc(&self.osc, "/M/{}", value);
+                    crate::send_f32_osc(&self.osc, &format!("/M/{value}"), value);
                 }
                 self.pressed = false;
             }

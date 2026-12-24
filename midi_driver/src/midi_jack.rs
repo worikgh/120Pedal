@@ -149,6 +149,20 @@ pub fn run<B: MidiByteReader, J: JackConnectionHandler + std::fmt::Debug>(
     channel: u8,
     jack_connections: &mut J,
 ) -> Result<(), Box<dyn Error>> {
+    run_from(byte_reader, command_table, channel, jack_connections, None)
+}
+
+/// Like `run`, but when `initial` is `Some(slot)` the pipes of that slot are
+/// connected before reading MIDI (the slot the state file says is selected,
+/// so the pedal plays straight after a (re)start without a foot switch
+/// press).
+pub fn run_from<B: MidiByteReader, J: JackConnectionHandler + std::fmt::Debug>(
+    byte_reader: &mut B,
+    command_table: &HashMap<u8, Vec<(String, String)>>,
+    channel: u8,
+    jack_connections: &mut J,
+    initial: Option<u8>,
+) -> Result<(), Box<dyn Error>> {
     // Track MIDI status
     let mut status: Option<MidiStatus> = None;
 
@@ -164,6 +178,28 @@ pub fn run<B: MidiByteReader, J: JackConnectionHandler + std::fmt::Debug>(
     for civ in command_table.iter() {
         for ci in civ.1.iter() {
             _ = jack_connections.unmake_jack(&ci.0, &ci.1);
+        }
+    }
+
+    // Route the pedal the state file says is selected, so the pedal plays
+    // straight away after a (re)start without waiting for a foot switch
+    // press.  The state file is not rewritten here (`write_state` happens on
+    // the next real Program Change).
+    if let Some(sel) = initial {
+        if !command_table.contains_key(&sel) {
+            eprintln!(
+                "DBG jack_midi: state-file selected pedal {sel} is not in the configuration; not routed"
+            );
+        }
+        if let Some(pipes) = command_table.get(&sel) {
+            eprintln!("DBG jack_midi: Connecting selected pedal {sel} from the state file");
+            for jc in pipes.iter() {
+                if jack_connections.make_jack(&jc.0, &jc.1).is_ok() {
+                    connected.insert((jc.0.as_str(), jc.1.as_str()));
+                }
+            }
+            effect = Some(sel);
+            state.selected = Some(sel);
         }
     }
 
@@ -258,11 +294,17 @@ fn inner_main() -> Result<(), Box<dyn Error>> {
         .expect("Configuration file on the command line");
     let (command_table, channel): (HashMap<u8, Vec<(String, String)>>, u8) =
         load_configuration(&cfg_file_name)?;
-    run(
+    // The slot `.state` says is selected is connected at start-up
+    let initial = read_state(&PathBuf::from(PEDAL_DIR))
+        .ok()
+        .flatten()
+        .and_then(|s| s.selected);
+    run_from(
         &mut io::stdin().lock(),
         &command_table,
         channel,
         &mut jack_connections,
+        initial,
     )
 }
 
@@ -486,6 +528,25 @@ mod tests {
         }
 
         #[test]
+        #[test]
+        fn test_run_from_connects_the_initial_slot() {
+            let table = create_test_table();
+            let mut mock_jack = MockJackConnectionHandler::new(&table_connections(&table));
+            // No MIDI bytes: only the initial slot's pipes are connected
+            let mut reader = Cursor::new(Vec::<u8>::new());
+            run_from(&mut reader, &table, 0, &mut mock_jack, Some(2)).unwrap();
+            assert_eq!(mock_jack.made_connections.len(), 2);
+            assert!(mock_jack
+                .made_connections
+                .contains(&("src1".to_string(), "dst1".to_string())));
+            assert!(mock_jack
+                .made_connections
+                .contains(&("src3".to_string(), "dst3".to_string())));
+            assert!(!mock_jack
+                .made_connections
+                .contains(&("src2".to_string(), "dst2".to_string())));
+        }
+
         fn test_run_with_program_change_and_previous_effect() {
             let table = create_test_table();
             let mut mock_jack = MockJackConnectionHandler::new(&table_connections(&table));
