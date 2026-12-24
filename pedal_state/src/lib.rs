@@ -29,6 +29,9 @@ use std::io::Read;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+pub mod boards;
+pub use boards::*;
+
 /// Largest effect slot number
 pub const MAX_SLOT: u8 = 255;
 
@@ -397,7 +400,7 @@ pub fn names_path(pedal_dir: &Path) -> PathBuf {
     PathBuf::from(pedal_dir).join(".names")
 }
 
-fn is_hex_colour(s: &str) -> bool {
+pub(crate) fn is_hex_colour(s: &str) -> bool {
     let hex = s.strip_prefix('#').unwrap_or("");
     (hex.len() == 6 || hex.len() == 8) && hex.bytes().all(|b| b.is_ascii_hexdigit())
 }

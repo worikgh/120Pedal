@@ -419,7 +419,42 @@ warning and uses the defaults (`master` 1.0, tuner on).
 - **Headless snapshots** — `qzn3t-gui -c <cmd> -x 1280 -y 640 --pedals-dir <dir>
   --screenshot out.bmp` (with `SDL_VIDEODRIVER=dummy SDL_RENDER_DRIVER=software`)
   writes one frame; `--click x,y`, `--tuner-open`, `--tuner-demo A,4,12` script
-  interactions for review.
+  interactions for review.  The editor screens are scripted with `--edit`,
+  `--edit-boards`, `--edit-browse <board>`, `--edit-controls <board>.<index>`
+  and `--catalogue <catalogue.json>`.
+
+### Local LV2 editor (EDIT)
+
+Tapping **EDIT** opens a full-screen editor overlay on the *running* pedal —
+the audio is never stopped and `mod-host` is not restarted:
+
+- **Pedals** — one row per foot switch (as many as the pedal has: 4 on the
+  SINCO), showing the board on that switch and its chain of plugins.  Tap a
+  chip for its controls, `+ ADD` to browse plugins, `✕` to remove, `◀`/`▶` to
+  reorder, **AUDITION** to play the board end-to-end on the edit bus, and
+  **ASSIGN…** to pick another board for the switch.  **BOARDS…** lists every
+  board (assigned or not).
+- **Boards** — create, duplicate, rename, delete and audition any number of
+  boards; boards are independent of the switches.
+- **Browse** — installed LV2 plugins (from the `lv2-catalogue` helper, cached
+  in `~/.cache/120pedal/lv2-catalogue.json`) with type chips and search.
+- **Controls** — a touch slider / switch / stepper per LV2 control port, and
+  `↺` to reset to the plugin default.  Edits are heard immediately on the
+  edit bus (`param_set` to the running instance) and saved to the board on
+  **SAVE**.  The footer says whether the board is audible.
+- Every structure change (add, remove, replace, reorder, assign, audition) is
+  planned as a transaction (`gui/src/lv2/plan.rs`): new instances are added
+  first, connections swapped with a short master fade, old instances removed
+  last; on a `mod-host` error the change is rolled back and the error shown.
+- **SAVE** writes `PEDALS/boards/*.json`, `PEDALS/switches.json` and the
+  generated `Initialise`, `pedal_<N>` and `.names`.  The Live cards take their
+  names and colours from these files.  `lv2-sets` (in `lv2-sets/`) validates,
+  emits and imports (mod-ui `.ttl`) them offline.
+- The **edit bus** is mixer input 9 (`qzn3t_mixer_8_1.pd`); it never changes
+  `.state` or the foot-switch routing.  `--mod-ui` keeps the old
+  `qzn3t_mod_ui.sh` path when EDIT is tapped.
+- Building needs the C compiler and `pkg-config` with `lilv-0`
+  (`liblilv-dev`) for the `lv2-catalogue` helper (built next to `qzn3t-gui`).
 
 ## Manually testing on the Pi
 

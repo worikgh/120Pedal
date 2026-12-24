@@ -22,8 +22,10 @@ use tuner::{TunerOverlay, TunerReadout, TunerState};
 mod app;
 mod backlight;
 mod controls;
+mod editor;
 mod effects;
 mod input;
+mod lv2;
 mod rect;
 mod send_osc;
 mod settings;
@@ -221,6 +223,48 @@ struct CmdArgs {
         help = "With --screenshot: show sample tuner data (note, octave, cents) e.g. A,4,12"
     )]
     pub tuner_demo: Option<String>,
+
+    #[arg(
+        long,
+        help = "With --screenshot: open the LV2 editor overlay at the Pedals screen"
+    )]
+    pub edit: bool,
+
+    #[arg(
+        long,
+        help = "With --screenshot: open a board's plugin controls, e.g. --edit-controls \"Fuzz + Delay\".0"
+    )]
+    pub edit_controls: Option<String>,
+
+    #[arg(
+        long,
+        help = "With --screenshot: open the Boards list in the editor"
+    )]
+    pub edit_boards: bool,
+
+    #[arg(
+        long,
+        help = "With --screenshot: open the plugin Browse screen for a board (needs --catalogue data)"
+    )]
+    pub edit_browse: Option<String>,
+
+    #[arg(
+        long,
+        help = "Catalogue JSON file to use instead of the scan/cache (for screenshots and tests)"
+    )]
+    pub catalogue: Option<PathBuf>,
+
+    #[arg(
+        long,
+        help = "Use the old mod-ui path when EDIT is tapped (the editor is the default)"
+    )]
+    pub mod_ui: bool,
+
+    #[arg(
+        long,
+        help = "mod-host protocol address (default: $MOD_HOST_ADDR or localhost:5555)"
+    )]
+    pub mod_host: Option<String>,
 }
 
 /// Parse "x,y" into a pointer point
@@ -506,6 +550,16 @@ fn inner_main() -> Result<(), Box<dyn Error>> {
             show_error_and_exit(None, dim, args.screenshot.as_deref(), &err.to_string());
         }
     };
+    // The Live cards' names and colours come from `switches.json` + boards/
+    // when those exist (the local editor's files); `.names` is the fallback.
+    let slot_names = if let Ok(boards) = pedal_state::load_boards(&pedals_path)
+        && let Ok(assignment) = pedal_state::load_assignment(&pedals_path)
+        && boards.iter().any(|b| assignment.slots.iter().any(|s| s.board.as_deref() == Some(b.name.as_str())))
+    {
+        Some(editor::names_from_boards(&assignment, &boards))
+    } else {
+        slot_names
+    };
 
     // Main window.  SDL failure (no display) can only go to stderr.
     let app = match App::try_new("Qzn3t", dim) {
@@ -524,9 +578,30 @@ fn inner_main() -> Result<(), Box<dyn Error>> {
     // status dot in the top bar
     let health = Arc::new(Mutex::new(DriverHealth::new()));
 
+    // The local LV2 editor (overlay, opened from the EDIT half of the
+    // Live/Edit toggle).  It talks to the running mod-host directly so the
+    // audio is not stopped while editing.
+    let mod_host_addr = args
+        .mod_host
+        .clone()
+        .or_else(|| env::var("MOD_HOST_ADDR").ok().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| format!("127.0.0.1:{}", lv2::mod_host::MOD_HOST_PORT));
+    let mut editor_state = lv2::EditorState::load(&pedals_path, &mod_host_addr);
+    if let Some(path) = &args.catalogue {
+        // Explicit catalogue fixture (screenshots/tests): skip the scan
+        match std::fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|t| lv2::catalogue::parse_catalogue(&t).map_err(|e| e.to_string())) {
+            Ok(cat) => editor_state.catalogue.set_ready(cat),
+            Err(e) => eprintln!("Error qzn3t_gui: --catalogue {}: {e}", path.display()),
+        }
+    }
+
     // The mode toggle.  It runs the command once at start-up to bring
-    // the pedals up in Live mode.
+    // the pedals up in Live mode.  Tapping EDIT opens the local editor
+    // overlay; the old mod-ui command path stays available with --mod-ui.
+    let editor_open_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut main_button = ModeToggle::new(lay.mode, command, CommandMode::LiveMode, health.clone());
+    main_button.editor_flag = Some(editor_open_flag.clone());
+    main_button.editor_enabled = !args.mod_ui;
     if !main_button.run_command() {
         show_error_and_exit(
             Some(&mut canvas),
@@ -644,6 +719,36 @@ fn inner_main() -> Result<(), Box<dyn Error>> {
     // paints.
     scene.add_overlay(vec![Box::new(settings_overlay)]);
 
+    // Full-screen LV2 editor overlay (opened from EDIT; the EDIT flag is set
+    // by the mode toggle's widget)
+    let mut editor_overlay = editor::EditorOverlay::new(
+        RectF::new(0.0, 0.0, theme.width as f32, theme.height as f32),
+        editor_state,
+    );
+    editor_overlay.open_flag = Some(editor_open_flag.clone());
+    if args.edit || args.edit_boards || args.edit_controls.is_some() || args.edit_browse.is_some() {
+        editor_overlay.open();
+        if args.edit_boards {
+            editor_overlay.screen = editor::Screen::Boards;
+        }
+        if let Some(spec) = &args.edit_browse {
+            editor_overlay.screen = editor::Screen::Browse { board: spec.clone() };
+        }
+        if let Some(spec) = &args.edit_controls {
+            // "<board>.<plugin index>"
+            if let Some((board, idx)) = spec.rsplit_once('.')
+                && let Ok(idx) = idx.parse::<usize>()
+            {
+                editor_overlay.screen = editor::Screen::Controls {
+                    board: board.to_string(),
+                    plugin: idx,
+                };
+                editor_overlay.state.open_controls(board, idx);
+            }
+        }
+    }
+    scene.add_overlay(vec![Box::new(editor_overlay)]);
+
     // Paint the background (top bar colour) then update the widgets so
     // their initial state is current before the first paint.
     canvas.clear(BAR_BG);
@@ -735,6 +840,54 @@ fn main() {
     eprintln!("DBG gui: PID {}", std::process::id());
     if let Err(err) = inner_main() {
         eprintln!("Error qzn3t_gui: inner_main: {err}");
+    }
+}
+
+#[cfg(test)]
+mod editor_flag_tests {
+    use super::*;
+    use simple::event::MouseEventType;
+
+    #[test]
+    fn tapping_edit_sets_the_editor_flag_and_keeps_live_running() {
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let health = Arc::new(Mutex::new(DriverHealth::new()));
+        let mut toggle = ModeToggle::new(
+            RectF::new(0.0, 0.0, 200.0, 80.0),
+            "/bin/true".to_string(),
+            CommandMode::LiveMode,
+            health,
+        );
+        toggle.editor_flag = Some(flag.clone());
+        toggle.editor_enabled = true;
+        let down = PointerEvent { kind: MouseEventType::Down, x: 150.0, y: 40.0 };
+        let up = PointerEvent { kind: MouseEventType::Up, x: 150.0, y: 40.0 };
+        toggle.on_pointer(down);
+        toggle.on_pointer(up);
+        // The editor opens; the mode stays Live and no command was started
+        assert!(flag.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(toggle.mode(), CommandMode::LiveMode);
+        assert!(!toggle.busy());
+    }
+
+    #[test]
+    fn tapping_edit_without_the_editor_runs_the_mod_ui_command() {
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let health = Arc::new(Mutex::new(DriverHealth::new()));
+        let mut toggle = ModeToggle::new(
+            RectF::new(0.0, 0.0, 200.0, 80.0),
+            "/bin/true".to_string(),
+            CommandMode::LiveMode,
+            health,
+        );
+        toggle.editor_flag = Some(flag.clone());
+        toggle.editor_enabled = false;
+        let down = PointerEvent { kind: MouseEventType::Down, x: 150.0, y: 40.0 };
+        let up = PointerEvent { kind: MouseEventType::Up, x: 150.0, y: 40.0 };
+        toggle.on_pointer(down);
+        toggle.on_pointer(up);
+        assert!(!flag.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(toggle.mode(), CommandMode::EditMode);
     }
 }
 

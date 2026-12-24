@@ -1,0 +1,1785 @@
+//! The full-screen LV2 editor overlay.
+//!
+//! Screens (see `plans/local-lv2-editor-plan.md` D6):
+//! 1. **Pedals** — one row per foot-switch slot the pedal has; each row shows
+//!    the board assigned to that switch and its chain of plugin chips.  Tap
+//!    a chip for its controls, `+` to browse/add, `✕` to remove, `◀`/`▶` to
+//!    reorder, **Audition** to hear the board on the edit bus, **Assign** to
+//!    pick the board on that switch, **Boards…** for the board list.
+//! 2. **Boards** — every board (assigned or not) with assignment chips,
+//!    **New**, **Duplicate**, **Rename**, **Delete**.
+//! 3. **Browse** — installed plugins with type chips and a search box;
+//!    tapping adds the plugin to the board that opened Browse.
+//! 4. **Controls** — one control per LV2 input port (slider / switch /
+//!    stepper), a `↺` reset button and a footer saying whether the board is
+//!    on the edit bus (audible now) or not.
+//!
+//! The overlay receives all pointer input while open (it is added as an
+//! overlay layer in `Scene`).  All host work happens on the editor's worker
+//! threads; this file only draws the state and translates taps into
+//! `EditorState` actions.
+
+use crate::input::PointerEvent;
+use crate::lv2::catalogue::{CataloguePlugin, Port, CHIPS};
+use crate::lv2::{EditorState, EditorStatus};
+use crate::rect::{Align, Canvas, RectF, VAlign};
+use crate::theme::*;
+use crate::widget::Widget;
+use pedal_state::{Board, SlotNames, parse_colour};
+use simple::event::MouseEventType;
+
+/// Which screen of the editor is showing
+#[derive(Debug, Clone, PartialEq)]
+pub enum Screen {
+    Pedals,
+    Boards,
+    /// Browse plugins to add to this board
+    Browse { board: String },
+    /// Controls of a plugin: board name and plugin index
+    Controls { board: String, plugin: usize },
+    /// A simple prompt (rename, new board name, confirm delete)
+    Prompt {
+        title: String,
+        text: String,
+        action: PromptAction,
+        /// Result of a "pick a colour" prompt etc.
+        kind: PromptKind,
+    },
+    /// Pick a board for a switch slot (or "Empty")
+    PickBoard { slot: u8 },
+    /// Pick a colour for a board
+    PickColour { board: String },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PromptAction {
+    NewBoard,
+    RenameBoard(String),
+    RenameBoardFrom(String, String),
+    DeleteBoard(String),
+    /// Leaving Edit with unsaved changes: Save / Discard / Cancel
+    LeaveEdit,
+    /// Browse screen's search text prompt
+    SearchPlugins,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PromptKind {
+    /// Text entry (on-screen keys + current text)
+    Text,
+    /// Yes / No confirmation
+    Confirm,
+    /// Save / Discard / Cancel
+    SaveDiscardCancel,
+}
+
+/// Geometry of one control row on the Controls screen
+pub struct ControlRow {
+    pub port: Port,
+    /// Slider / stepper lane (drag area)
+    pub lane: RectF,
+    /// Reset button
+    pub reset: RectF,
+    /// Whole row
+    pub row: RectF,
+}
+
+/// The editor overlay widget
+pub struct EditorOverlay {
+    bounds: RectF,
+    pub state: EditorState,
+    /// Whether the overlay is showing
+    pub open: bool,
+    pub screen: Screen,
+    /// Set by the mode toggle when EDIT is tapped (when set, the overlay
+    /// opens on the next update)
+    pub open_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Scroll offset of the current scrollable screen (pixels)
+    scroll: f32,
+    /// Touch capture inside the overlay
+    drag: Option<Drag>,
+    /// Text entry buffer for prompts
+    pub prompt_text: String,
+    /// Applies the overlay's state (open, screen) to the outside world
+    /// (opens the overlay when the EDIT half is tapped)
+    pressed_back: bool,
+    /// Browse filter
+    pub browse_chip: usize,
+    pub browse_query: String,
+    /// The Browse screen's board, remembered while a prompt is open
+    browse_return: Option<String>,
+    /// Controls scroll (pixels to drag the slider value by when finger moves)
+    drag_start: Option<DragStart>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Drag {
+    /// Vertical scroll: start y, start scroll
+    Scroll { start_y: f32, start_scroll: f32 },
+    /// Dragging a control lane: port index, the lane rect
+    Control { plugin: usize, port: usize, lane: RectF },
+    /// Dragging a plugin chip to reorder (Pedals screen): board, from index
+    Chip { board: String, from: usize },
+}
+
+#[derive(Debug, Clone)]
+struct DragStart {
+    value: f32,
+}
+
+/// Top-bar height of the editor (logical pixels at 1.0 scale)
+const TOP_H: f32 = 64.0;
+/// Height of one plugin chip in a chain row
+const CHIP_H: f32 = 56.0;
+/// Minimum height of a list row
+const ROW_H: f32 = 64.0;
+/// Height of one control row
+const CTRL_H: f32 = 64.0;
+
+impl EditorOverlay {
+    pub fn new(bounds: RectF, state: EditorState) -> Self {
+        Self {
+            bounds,
+            state,
+            open: false,
+            screen: Screen::Pedals,
+            open_flag: None,
+            scroll: 0.0,
+            drag: None,
+            prompt_text: String::new(),
+            pressed_back: false,
+            browse_chip: 0,
+            browse_query: String::new(),
+            browse_return: None,
+            drag_start: None,
+        }
+    }
+
+    /// Open the editor at the Pedals screen
+    pub fn open(&mut self) {
+        self.open = true;
+        self.screen = Screen::Pedals;
+        self.scroll = 0.0;
+        self.drag = None;
+        // Make sure the catalogue is being loaded
+        self.state.catalogue.ensure_loaded(false);
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    fn theme(&self) -> Theme {
+        Theme::new(self.bounds.w.round() as u16, self.bounds.h.round() as u16)
+    }
+
+    /// Top bar with Back, title and Save / Undo / Discard buttons
+    fn top_bar(&self, theme: &Theme) -> (RectF, RectF, RectF, RectF, RectF) {
+        let top = RectF::new(0.0, 0.0, self.bounds.w, theme.px(TOP_H));
+        let inner = top.inset_xy(theme.pad(), theme.gap());
+        let btn_w = theme.px(120.0).min(inner.w * 0.16);
+        let (back, rest) = inner.split_left(btn_w);
+        let (rest, save) = rest.split_right(btn_w);
+        let (rest, undo) = rest.split_right(btn_w);
+        let gap = theme.gap();
+        let save = save.inset_xy(gap * 0.25, 0.0);
+        let undo = undo.inset_xy(gap * 0.25, 0.0);
+        let back = back.inset_xy(gap * 0.25, 0.0);
+        (top, back, undo, save, rest)
+    }
+
+    /// Body below the top bar
+    fn body(&self, theme: &Theme) -> RectF {
+        RectF::new(
+            0.0,
+            theme.px(TOP_H),
+            self.bounds.w,
+            self.bounds.h - theme.px(TOP_H),
+        )
+    }
+
+    /// The visible list area of the Pedals screen (above the footer)
+    fn pedals_list(&self, theme: &Theme) -> RectF {
+        let body = self.body(theme);
+        let inner = body.inset_xy(theme.pad(), theme.gap());
+        let (list, _) = inner.split_bottom(theme.px(56.0) + theme.gap());
+        list
+    }
+
+    /// Rows for the Pedals screen: (row rect, switch slot)
+    fn pedal_rows(&self, theme: &Theme) -> Vec<(RectF, u8)> {
+        let list = self.pedals_list(theme);
+        // One row per switch slot.  Each row holds the board name, the chip
+        // line(s) and its action buttons; its height adapts to the number of
+        // plugins in the board.
+        let mut rows = Vec::new();
+        let mut y = list.y - self.scroll;
+        let heading_h = theme.px(46.0);
+        let chip_h = theme.px(CHIP_H) + theme.px(8.0);
+        for s in &self.state.assignment.slots {
+            let board = s.board.as_deref().and_then(|n| self.state.board(n));
+            let plugins = board.map(|b| b.plugins.len()).unwrap_or(0);
+            let chip_w = theme.px(210.0) + theme.px(8.0);
+            let per_row = ((list.w - theme.px(16.0) + theme.px(8.0)) / chip_w).floor().max(1.0) as usize;
+            // The "+" chip counts as one more item
+            let chip_rows = (plugins + 1).div_ceil(per_row).max(1);
+            let h = heading_h + theme.px(6.0) + chip_rows as f32 * chip_h + theme.px(6.0);
+            rows.push((RectF::new(list.x, y, list.w, h), s.slot));
+            y += h + theme.px(8.0);
+        }
+        rows
+    }
+
+    fn board_list(&self, theme: &Theme) -> (RectF, RectF) {
+        let body = self.body(theme);
+        let inner = body.inset_xy(theme.pad(), theme.gap());
+        let (list, _spacer) = inner.split_bottom(theme.px(64.0) + theme.gap());
+        let buttons = RectF::new(
+            inner.x,
+            inner.bottom() - theme.px(64.0),
+            inner.w,
+            theme.px(64.0),
+        );
+        (list, buttons)
+    }
+
+    fn browse_rows(&self, theme: &Theme) -> (RectF, RectF) {
+        let body = self.body(theme);
+        let inner = body.inset_xy(theme.pad(), theme.gap());
+        inner.split_top(theme.px(104.0))
+    }
+
+    /// The search field and its SEARCH button inside the Browse header band
+    fn browse_search(&self, theme: &Theme, top: &RectF) -> (RectF, RectF) {
+        let row = RectF::new(top.x, top.y + theme.px(50.0), top.w, theme.px(48.0));
+        let (field, search) = row.split_right(theme.px(150.0));
+        (
+            RectF::new(field.x, field.y, field.w - theme.px(8.0), field.h),
+            RectF::new(
+                search.x + theme.px(4.0),
+                search.y + theme.px(2.0),
+                search.w - theme.px(4.0),
+                search.h - theme.px(4.0),
+            ),
+        )
+    }
+
+    fn control_rows(&self, theme: &Theme, board: &str, plugin: usize) -> (RectF, Vec<ControlRow>) {
+        let body = self.body(theme);
+        let inner = body.inset_xy(theme.pad(), theme.gap());
+        let (_spacer, _) = inner.split_bottom(theme.px(64.0) + theme.gap());
+        let list = RectF::new(inner.x, inner.y, inner.w, inner.h - theme.px(64.0) - theme.gap());
+        let uri = self
+            .state
+            .board(board)
+            .and_then(|b| b.plugins.get(plugin))
+            .map(|p| p.uri.clone());
+        let Some(cp) = uri.and_then(|u| {
+            self.state
+                .catalogue
+                .catalogue()
+                .and_then(|c| c.find(&u).or_else(|| c.find_uri_suffix(&u)).cloned())
+        }) else {
+            return (list, Vec::new());
+        };
+        let mut ports: Vec<Port> = cp.ports.iter().filter(|p| p.is_bypass()).cloned().collect();
+        ports.extend(cp.ports.iter().filter(|p| !p.is_bypass()).cloned());
+        let mut rows = Vec::new();
+        let mut y = list.y - self.scroll + theme.gap();
+        let row_w = (list.w - theme.px(16.0)).min(theme.px(900.0));
+        let x = list.x + (list.w - row_w) / 2.0;
+        for port in ports {
+            let row = RectF::new(x, y, row_w, theme.px(CTRL_H));
+            let (value_area, rst) = row.split_right(theme.px(64.0));
+            let (label_area, lane_area) = value_area.split_left(theme.px(190.0));
+            let _ = label_area;
+            let lane = lane_area.inset_xy(theme.px(8.0), theme.px(14.0));
+            let reset = RectF::new(rst.x + theme.px(8.0), rst.y + theme.px(6.0), rst.w - theme.px(12.0), rst.h - theme.px(12.0));
+            rows.push(ControlRow { port, lane, reset, row });
+            y += theme.px(CTRL_H + 6.0);
+        }
+        (list, rows)
+    }
+
+    /// True when the title bar's Back would leave the editor with unsaved
+    /// changes (showing the Save/Discard/Cancel prompt instead)
+    fn request_back(&mut self) {
+        match self.screen.clone() {
+            Screen::Pedals => {
+                if self.state.dirty() {
+                    self.screen = Screen::Prompt {
+                        title: "Unsaved changes".into(),
+                        text: "Keep changes? Save / Discard / Cancel".into(),
+                        action: PromptAction::LeaveEdit,
+                        kind: PromptKind::SaveDiscardCancel,
+                    };
+                } else {
+                    self.open = false;
+                    self.request_close();
+                }
+            }
+            Screen::Boards => self.screen = Screen::Pedals,
+            Screen::Browse { .. } => {
+                self.screen = Screen::Pedals;
+                self.scroll = 0.0;
+            }
+            Screen::Controls { .. } => {
+                self.screen = Screen::Pedals;
+                self.state.focus = None;
+                self.scroll = 0.0;
+            }
+            Screen::Prompt { .. } | Screen::PickBoard { .. } | Screen::PickColour { .. } => {
+                self.screen = Screen::Pedals;
+            }
+        }
+    }
+
+    fn request_close(&mut self) {
+        self.state.close();
+        self.screen = Screen::Pedals;
+        self.scroll = 0.0;
+    }
+
+    fn press(&mut self, x: f32, y: f32) {
+        let theme = self.theme();
+        if std::env::var_os("QZN3T_EDITOR_DEBUG").is_some() {
+            eprintln!("DBG press {:?} at ({x},{y})", self.screen);
+        }
+        let (top, back, undo, save, title) = self.top_bar(&theme);
+        if top.contains(x, y) {
+            if back.contains(x, y) {
+                self.request_back();
+            } else if undo.contains(x, y) && self.screen == Screen::Pedals {
+                self.state.undo();
+            } else if save.contains(x, y) {
+                match self.state.save() {
+                    Ok(()) => {}
+                    Err(e) => self.state.toast(format!("Save failed: {e}")),
+                }
+            }
+            let _ = title;
+            return;
+        }
+        // Open the host (the first interaction may be the first connection)
+        match self.screen.clone() {
+            Screen::Pedals => self.press_pedals(&theme, x, y),
+            Screen::Boards => self.press_boards(&theme, x, y),
+            Screen::Browse { board } => self.press_browse(&theme, &board, x, y),
+            Screen::Controls { board, plugin } => self.press_controls(&theme, &board, plugin, x, y),
+            Screen::Prompt { action, kind, .. } => self.press_prompt(&theme, &action, kind, x, y),
+            Screen::PickBoard { slot } => self.press_pick_board(&theme, slot, x, y),
+            Screen::PickColour { board } => self.press_pick_colour(&theme, &board, x, y),
+        }
+    }
+
+    fn press_pedals(&mut self, theme: &Theme, x: f32, y: f32) {
+        let body = self.body(theme);
+        let inner = body.inset_xy(theme.pad(), theme.gap());
+        let (footer, _) = inner.split_bottom(theme.px(56.0) + theme.gap());
+        let footer = RectF::new(footer.x, inner.bottom() - theme.px(56.0), footer.w, theme.px(56.0));
+        let (b_boards, rest) = footer.split_left(theme.px(170.0));
+        let (rest, b_new) = rest.split_right(theme.px(170.0));
+        let (b_audition, _) = rest.inset_xy(theme.px(60.0), 0.0).split_left(theme.px(220.0));
+        if b_boards.inset(theme.px(4.0)).contains(x, y) {
+            self.screen = Screen::Boards;
+            self.scroll = 0.0;
+            return;
+        }
+        if b_new.inset(theme.px(4.0)).contains(x, y) {
+            self.open_prompt("New board", PromptAction::NewBoard, PromptKind::Text);
+            return;
+        }
+        if b_audition.inset(theme.px(4.0)).contains(x, y) {
+
+            if self.state.edit_bus.is_some() {
+                self.state.audition(None);
+            } else if let Some(b) = self.focused_board() {
+                self.state.audition(Some(&b));
+            } else if let Some(n) = self.first_board_name() {
+                self.state.audition(Some(&n));
+            }
+            return;
+        }
+        // Rows
+        let rows = self.pedal_rows(theme);
+        for (row, slot) in rows {
+            if !row.contains(x, y) {
+                continue;
+            }
+            // Board heading area: Assign... button
+            let heading = RectF::new(row.x, row.y, row.w, theme.px(46.0));
+            let assign_btn = RectF::new(
+                heading.right() - theme.px(200.0),
+                heading.y + theme.px(3.0),
+                theme.px(96.0),
+                heading.h - theme.px(6.0),
+            );
+            let audition_btn = RectF::new(
+                assign_btn.x - theme.px(108.0),
+                assign_btn.y,
+                theme.px(100.0),
+                assign_btn.h,
+            );
+            if assign_btn.contains(x, y) {
+                self.screen = Screen::PickBoard { slot };
+                return;
+            }
+            if audition_btn.contains(x, y) {
+                if let Some(name) = self.state.assignment.board_for(slot).map(str::to_string) {
+                    if self.state.edit_bus.as_deref() == Some(name.as_str()) {
+                        self.state.audition(None);
+                    } else {
+                        self.state.audition(Some(&name));
+                    }
+                }
+                return;
+            }
+            let Some(board_name) = self.state.assignment.board_for(slot).map(str::to_string) else {
+                // Empty row: the whole row picks a board
+                self.screen = Screen::PickBoard { slot };
+                return;
+            };
+            let Some(board) = self.state.board(&board_name).cloned() else {
+                return;
+            };
+            // Chips
+            let chips_y = row.y + theme.px(46.0) + theme.px(6.0);
+            let chip_w = theme.px(210.0);
+            let chip_gap = theme.px(8.0);
+            let avail_w = row.w - theme.px(8.0);
+            let per_row = ((avail_w + chip_gap) / (chip_w + chip_gap)).floor().max(1.0) as usize;
+            for (i, _plugin) in board.plugins.iter().enumerate() {
+                let col = i % per_row;
+                let line = i / per_row;
+                let chip = RectF::new(
+                    row.x + theme.px(8.0) + col as f32 * (chip_w + chip_gap),
+                    chips_y + line as f32 * (theme.px(CHIP_H) + theme.px(8.0)),
+                    chip_w,
+                    theme.px(CHIP_H),
+                );
+                if chip.contains(x, y) {
+                    let cw = chip.w;
+                    let (del_w, _) = (theme.px(48.0), ());
+                    let del = RectF::new(chip.right() - del_w.min(cw), chip.y + 4.0, del_w.min(cw) - 4.0, chip.h - 8.0);
+                    let mv = theme.px(40.0);
+                    let left = RectF::new(chip.x + 2.0, chip.y + 4.0, mv - 4.0, chip.h - 8.0);
+                    let right = RectF::new(chip.x + mv + 2.0, chip.y + 4.0, mv - 4.0, chip.h - 8.0);
+                    if del.contains(x, y) {
+                        self.state.remove_plugin(&board_name, i);
+                    } else if left.contains(x, y) {
+                        if i > 0 {
+                            self.state.reorder_plugin(&board_name, i, i - 1);
+                        }
+                    } else if right.contains(x, y) {
+                        if i + 1 < board.plugins.len() {
+                            self.state.reorder_plugin(&board_name, i, i + 1);
+                        }
+                    } else {
+                        self.screen = Screen::Controls {
+                            board: board_name.clone(),
+                            plugin: i,
+                        };
+                        self.scroll = 0.0;
+                        self.state.open_controls(&board_name, i);
+                    }
+                    return;
+                }
+            }
+            // "+" chip to add a plugin
+            let idx = board.plugins.len();
+            let col = idx % per_row;
+            let line = idx / per_row;
+            let add = RectF::new(
+                row.x + theme.px(8.0) + col as f32 * (chip_w + chip_gap),
+                chips_y + line as f32 * (theme.px(CHIP_H) + theme.px(8.0)),
+                theme.px(120.0),
+                theme.px(CHIP_H),
+            );
+            if add.contains(x, y) {
+                self.begin_browse(&board_name);
+                return;
+            }
+            // The row's button at the far right of the heading is Assign
+            return;
+        }
+    }
+
+    fn press_boards(&mut self, theme: &Theme, x: f32, y: f32) {
+        let (list, buttons) = self.board_list(theme);
+        // Buttons under the list: New / Duplicate / Rename / Delete
+        let (b_new, rest) = buttons.split_left(theme.px(150.0));
+        let (rest, b_del) = rest.split_right(theme.px(150.0));
+        let (rest, b_ren) = rest.split_right(theme.px(150.0));
+        let (b_dup, _) = rest.split_left(theme.px(170.0));
+        let btn = |r: RectF| r.inset_xy(theme.px(4.0), theme.px(4.0));
+        for (r, action) in [
+            (b_new, 0),
+            (b_dup, 1),
+            (b_ren, 2),
+            (b_del, 3),
+        ] {
+            if !btn(r).contains(x, y) {
+                continue;
+            }
+            let selected = self.selected_board_in_list();
+            match action {
+                0 => self.open_prompt("New board", PromptAction::NewBoard, PromptKind::Text),
+                1 => {
+                    if let Some(src) = selected.clone() {
+                        let new = self.state.duplicate_board(&src);
+                        if let Some(n) = new {
+                            self.state.toast(format!("{n} created (unassigned)"));
+                        }
+                    }
+                }
+                2 => {
+                    if let Some(src) = selected.clone() {
+                        self.open_prompt(
+                            "Rename board",
+                            PromptAction::RenameBoard(src),
+                            PromptKind::Text,
+                        );
+                    }
+                }
+                3 => {
+                    if let Some(src) = selected {
+                        self.open_prompt(
+                            &format!("Delete {src}?"),
+                            PromptAction::DeleteBoard(src),
+                            PromptKind::Confirm,
+                        );
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        // List rows
+        let mut y = list.y - self.scroll;
+        let row_h = theme.px(ROW_H);
+        let board_names: Vec<String> = self.state.boards.iter().map(|b| b.name.clone()).collect();
+        for b_name in &board_names {
+            let row = RectF::new(list.x - theme.px(8.0), y - theme.px(2.0), list.w + theme.px(16.0), row_h - theme.px(6.0));
+            let _ = row;
+            let y_cursor = y;
+            y += row_h;
+            let cur = RectF::new(list.x, y_cursor, list.w, row_h - theme.px(8.0));
+            if !cur.contains(x, y) {
+                continue;
+            }
+            // Right: Duplicate / Rename / Delete quick buttons? Row tap opens
+            // the Pedals screen with the board on the bus; the `...` button
+            // opens actions.
+            self.select_board_in_list(b_name);
+            // Right-hand buttons: "Audition" and "Rename" drawn by paint
+            let (row_main, row_right) = cur.split_right(theme.px(200.0));
+            let (aud, ren) = row_right.split_left(theme.px(96.0));
+            if aud.contains(x, y) {
+                if self.state.edit_bus.as_deref() == Some(b_name.as_str()) {
+                    self.state.audition(None);
+                } else {
+                    self.state.audition(Some(b_name));
+                }
+                return;
+            }
+            if ren.contains(x, y) {
+                self.open_prompt(
+                    "Rename board",
+                    PromptAction::RenameBoard(b_name.clone()),
+                    PromptKind::Text,
+                );
+                return;
+            }
+            if row_main.contains(x, y) {
+                // Open the board's first plugin controls (or the Pedals screen)
+                self.screen = Screen::Pedals;
+                return;
+            }
+        }
+    }
+
+    fn press_browse(&mut self, theme: &Theme, board: &str, x: f32, y: f32) {
+        let body = self.body(theme);
+        let inner = body.inset_xy(theme.pad(), theme.gap());
+        let (top, rest) = inner.split_top(theme.px(104.0));
+        // Type chips row: ALL | Distortion | ...
+        let chip_count = CHIPS.len();
+        let gap = theme.px(6.0);
+        let cw = (top.w - gap * (chip_count as f32 - 1.0)) / chip_count as f32;
+        for (i, _chip) in CHIPS.iter().enumerate() {
+            let r = RectF::new(top.x + i as f32 * (cw + gap), top.y, cw, theme.px(44.0));
+            if r.contains(x, y) {
+                self.browse_chip = i;
+                self.scroll = 0.0;
+                return;
+            }
+        }
+        // Search field / SEARCH button: opens the text prompt (on-screen
+        // keyboard) whose result filters the list
+        let (_field, search_btn) = self.browse_search(theme, &top);
+        if search_btn.contains(x, y) {
+            self.browse_return = Some(board.to_string());
+            self.open_prompt("Search plugins", PromptAction::SearchPlugins, PromptKind::Text);
+            return;
+        }
+        // Rows
+        let list = rest;
+        let row_h = theme.px(ROW_H);
+        let Some(cat) = self.state.catalogue.catalogue() else {
+            return;
+        };
+        let chip = CHIPS[self.browse_chip.min(CHIPS.len() - 1)];
+        let plugins: Vec<&CataloguePlugin> = cat.search(chip, &self.browse_query);
+        let mut y0 = list.y - self.scroll;
+        for p in plugins {
+            let row = RectF::new(list.x, y0, list.w, row_h - theme.px(6.0));
+            y0 += row_h;
+            if row.contains(x, y) {
+                let uri = p.uri.clone();
+                self.state.add_plugin(board, &uri);
+                self.screen = Screen::Pedals;
+                self.scroll = 0.0;
+                return;
+            }
+        }
+    }
+
+    fn press_controls(&mut self, theme: &Theme, board: &str, plugin: usize, x: f32, y: f32) {
+        let (list, rows) = self.control_rows(theme, board, plugin);
+        let _ = list;
+        for (idx, r) in rows.iter().enumerate() {
+            if r.reset.contains(x, y) {
+                self.state.reset_param(board, plugin, &r.port.symbol);
+                return;
+            }
+            if r.row.contains(x, y) {
+                if r.port.toggled || r.port.integer && false {
+                    // toggles flip on press
+                    let cur = self.param_value(board, plugin, &r.port);
+                    let next = if cur >= 0.5 { 0.0 } else { 1.0 };
+                    self.state.set_param(board, plugin, &r.port.symbol, next, true);
+                    return;
+                }
+                // Start dragging the lane
+                let cur = self.param_value(board, plugin, &r.port);
+                let v = self.value_for_x(&r.port, &r.lane, x);
+                self.state.set_param(board, plugin, &r.port.symbol, v, true);
+                self.drag = Some(Drag::Control {
+                    plugin,
+                    port: idx,
+                    lane: r.lane,
+                });
+                self.drag_start = Some(DragStart { value: cur });
+                return;
+            }
+        }
+        // No control hit: a vertical drag scrolls the control list
+        self.drag = Some(Drag::Scroll {
+            start_y: y,
+            start_scroll: self.scroll,
+        });
+    }
+
+    fn press_prompt(&mut self, theme: &Theme, action: &PromptAction, kind: PromptKind, x: f32, y: f32) {
+        let _ = theme;
+        if kind == PromptKind::SaveDiscardCancel {
+            let (panel, buttons) = self.prompt_panel();
+            let cols = buttons.columns(3, theme.px(12.0));
+            for (i, r) in cols.iter().enumerate() {
+                if r.inset_xy(theme.px(4.0), theme.px(4.0)).contains(x, y) {
+                    match i {
+                        0 => {
+                            // Save then leave
+                            match self.state.save() {
+                                Ok(()) => {
+                                    self.open = false;
+                                    self.request_close();
+                                }
+                                Err(e) => self.state.toast(format!("Save failed: {e}")),
+                            }
+                        }
+                        1 => {
+                            // Discard and leave
+                            self.state.discard_draft();
+                            self.open = false;
+                            self.screen = Screen::Pedals;
+                        }
+                        _ => self.screen = Screen::Pedals,
+                    }
+                    let _ = panel;
+                    return;
+                }
+            }
+            return;
+        }
+        let (panel, _buttons) = self.prompt_panel();
+        let _ = panel;
+        // Text prompt: on-screen keyboard of A-Z, 0-9, space, backspace plus
+        // OK / Cancel; confirm: Yes / No.
+        let (keys, ok_cancel) = prompt_keys(&self.prompt_panel(), theme);
+        let (ok, cancel) = ok_cancel;
+        if kind == PromptKind::Confirm {
+            if ok.contains(x, y) {
+                self.confirm_prompt(action.clone());
+            } else if cancel.contains(x, y) {
+                self.screen = Screen::Pedals;
+            }
+            return;
+        }
+        for (ch, r) in keys {
+            if r.contains(x, y) {
+                match ch {
+                    '\u{8}' => {
+                        self.prompt_text.pop();
+                    }
+                    ' ' => {
+                        if self.prompt_text.len() < 24 {
+                            self.prompt_text.push(' ');
+                        }
+                    }
+                    c => {
+                        if self.prompt_text.chars().count() < 24 {
+                            self.prompt_text.push(c);
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        if ok.contains(x, y) {
+            let text = self.prompt_text.trim().to_string();
+            if !text.is_empty() {
+                self.confirm_prompt(action.clone());
+            }
+        } else if cancel.contains(x, y) {
+            self.screen = Screen::Pedals;
+        }
+    }
+
+    fn press_pick_board(&mut self, theme: &Theme, slot: u8, x: f32, y: f32) {
+        let list = self.pick_list(&theme);
+        let row_h = theme.px(ROW_H);
+        let mut y0 = list.y - self.scroll;
+        // First row: "Empty" (unassign)
+        let empty = RectF::new(list.x, y0, list.w, row_h - theme.px(6.0));
+        y0 += row_h;
+        if empty.contains(x, y) {
+            self.state.assign(slot, None);
+            self.screen = Screen::Pedals;
+            return;
+        }
+        for b in &self.state.boards {
+            let row = RectF::new(list.x, y0, list.w, row_h - theme.px(6.0));
+            y0 += row_h;
+            if row.contains(x, y) {
+                let name = b.name.clone();
+                self.state.assign(slot, Some(&name));
+                self.screen = Screen::Pedals;
+                return;
+            }
+        }
+    }
+
+    fn press_pick_colour(&mut self, theme: &Theme, board: &str, x: f32, y: f32) {
+        let (cells, none) = self.colour_cells(theme);
+        if none.contains(x, y) {
+            self.state.recolour_board(board, None);
+            self.screen = Screen::Boards;
+            return;
+        }
+        for (colour, r) in cells {
+            if r.contains(x, y) {
+                self.state.recolour_board(board, Some(&colour));
+                self.screen = Screen::Boards;
+                return;
+            }
+        }
+    }
+
+    fn confirm_prompt(&mut self, action: PromptAction) {
+        match action {
+            PromptAction::NewBoard => {
+                let name = self.prompt_text.trim().to_string();
+                if !name.is_empty() {
+                    let n = self.state.new_board(&name);
+                    self.state.toast(format!("{n} created (unassigned)"));
+                    self.screen = Screen::Pedals;
+                }
+            }
+            PromptAction::RenameBoard(old) => {
+                let new = self.prompt_text.trim().to_string();
+                if !new.is_empty() {
+                    self.state.rename_board(&old, &new);
+                }
+                self.screen = Screen::Boards;
+            }
+            PromptAction::RenameBoardFrom(old, _) => {
+                let new = self.prompt_text.trim().to_string();
+                if !new.is_empty() {
+                    self.state.rename_board(&old, &new);
+                }
+                self.screen = Screen::Pedals;
+            }
+            PromptAction::DeleteBoard(name) => {
+                self.state.delete_board(&name);
+                self.screen = Screen::Boards;
+            }
+            PromptAction::SearchPlugins => {
+                self.browse_query = self.prompt_text.trim().to_string();
+                self.scroll = 0.0;
+                self.screen = match self.browse_return.take() {
+                    Some(board) => Screen::Browse { board },
+                    None => Screen::Pedals,
+                };
+            }
+            PromptAction::LeaveEdit => unreachable!("handled by the Save/Discard/Cancel buttons"),
+        }
+    }
+
+    fn open_prompt(&mut self, title: &str, action: PromptAction, kind: PromptKind) {
+        if let Screen::Browse { board } = &self.screen
+            && self.browse_return.is_none()
+        {
+            self.browse_return = Some(board.clone());
+        }
+        self.prompt_text = match &action {
+            PromptAction::RenameBoard(old) => old.clone(),
+            PromptAction::SearchPlugins => self.browse_query.clone(),
+            _ => String::new(),
+        };
+        self.screen = Screen::Prompt {
+            title: title.to_string(),
+            text: match kind {
+                PromptKind::Confirm => String::new(),
+                _ => self.prompt_text.clone(),
+            },
+            action,
+            kind,
+        };
+    }
+
+    fn begin_browse(&mut self, board: &str) {
+        self.browse_query.clear();
+        self.screen = Screen::Browse {
+            board: board.to_string(),
+        };
+        self.scroll = 0.0;
+        self.state.catalogue.ensure_loaded(false);
+    }
+
+    /// Value of a control from the draft (falls back to the catalogue default)
+    fn param_value(&self, board: &str, plugin: usize, port: &Port) -> f32 {
+        self.state
+            .board(board)
+            .and_then(|b| b.plugins.get(plugin))
+            .and_then(|p| p.params.get(&port.symbol).copied())
+            .unwrap_or(port.default)
+    }
+
+    fn value_for_x(&self, port: &Port, lane: &RectF, x: f32) -> f32 {
+        let t = ((x - lane.x) / lane.w.max(1.0)).clamp(0.0, 1.0);
+        port.pos_to_value(t)
+    }
+
+    fn focused_board(&self) -> Option<String> {
+        self.state.focused().map(|(b, _)| b)
+    }
+
+    fn first_board_name(&self) -> Option<String> {
+        self.state.boards.first().map(|b| b.name.clone())
+    }
+
+    /// The board selected in the Boards list (the one shown as focused)
+    fn selected_board_in_list(&self) -> Option<String> {
+        self.state
+            .focus
+            .as_deref()
+            .and_then(|f| f.rsplit_once('#').map(|(b, _)| b.to_string()))
+            .or_else(|| self.state.boards.first().map(|b| b.name.clone()))
+    }
+
+    fn select_board_in_list(&mut self, name: &str) {
+        self.state.focus = Some(format!("{name}#0"));
+    }
+
+    fn pick_list(&self, theme: &Theme) -> RectF {
+        let body = self.body(theme);
+        body.inset_xy(theme.pad(), theme.gap())
+    }
+
+    fn prompt_panel(&self) -> (RectF, RectF) {
+        let b = self.bounds;
+        let w = (b.w * 0.60).min(760.0).max(320.0);
+        let h = (b.h * 0.80).min(560.0).max(280.0);
+        let panel = RectF::new(b.center_x() - w / 2.0, b.center_y() - h / 2.0, w, h);
+        let inner = panel.inset(20.0);
+        let (title, rest) = inner.split_top(52.0);
+        let (buttons, _) = rest.split_bottom(64.0);
+        (panel, buttons)
+    }
+
+    fn colour_cells(&self, theme: &Theme) -> (Vec<(String, RectF)>, RectF) {
+        let b = self.bounds;
+        let w = (b.w * 0.6).min(700.0);
+        let h = (b.h * 0.5).min(340.0);
+        let panel = RectF::new(b.center_x() - w / 2.0, b.center_y() - h / 2.0, w, h);
+        let inner = panel.inset(20.0);
+        let (_, rest) = inner.split_top(52.0);
+        let (_, grid) = rest.split_bottom(64.0);
+        let colours = ["#e55353", "#e5a53d", "#3da53d", "#3da5ff", "#7a5cff", "#b98aff", "#e553b8", "#8e98a8"];
+        let cols = 4;
+        let cell_w = (grid.w - theme.px(8.0) * (cols as f32 - 1.0)) / cols as f32;
+        let cell_h = theme.px(64.0);
+        let mut out = Vec::new();
+        for (i, c) in colours.iter().enumerate() {
+            let cx = grid.x + (i % cols) as f32 * (cell_w + theme.px(8.0));
+            let cy = grid.y + (i / cols) as f32 * (cell_h + theme.px(8.0));
+            out.push((c.to_string(), RectF::new(cx, cy, cell_w, cell_h)));
+        }
+        let none = RectF::new(grid.x, grid.y + 2.0 * (cell_h + theme.px(8.0)) + theme.px(16.0), theme.px(160.0), cell_h);
+        (out, none)
+    }
+
+    fn press_scroll_down(&mut self, x: f32, y: f32) {
+        // The start of a scrollable drag; the press handler may already have
+        // consumed the point.
+        let _ = (x, y);
+    }
+
+    fn max_scroll(&self, theme: &Theme) -> f32 {
+        match &self.screen {
+            Screen::Pedals => {
+                let rows = self.pedal_rows(theme);
+                let bottom = rows.last().map(|(r, _)| r.bottom()).unwrap_or(0.0);
+                let list = self.pedals_list(theme);
+                (bottom - list.bottom() + self.scroll).max(0.0)
+            }
+            Screen::Boards => {
+                let (list, _) = self.board_list(theme);
+                let total = self.state.boards.len() as f32 * theme.px(ROW_H);
+                (total - list.h).max(0.0)
+            }
+            Screen::Browse { .. } => {
+                let (_, rest) = self.browse_rows(theme);
+                let chip = CHIPS[self.browse_chip.min(CHIPS.len() - 1)];
+                let n = self
+                    .state
+                    .catalogue
+                    .catalogue()
+                    .map(|c| c.search(chip, &self.browse_query).len())
+                    .unwrap_or(0);
+                (n as f32 * theme.px(ROW_H) - rest.h).max(0.0)
+            }
+            Screen::Controls { board, plugin } => {
+                let (list, _) = self.control_rows(theme, board, *plugin);
+                let uri = self
+                    .state
+                    .board(board)
+                    .and_then(|b| b.plugins.get(*plugin))
+                    .map(|p| p.uri.clone());
+                let n = uri
+                    .and_then(|u| self.state.catalogue.catalogue().and_then(|c| c.find(&u)))
+                    .map(|cp| cp.ports.len())
+                    .unwrap_or(0);
+                (n as f32 * theme.px(CTRL_H + 6.0) - list.h).max(0.0)
+            }
+            _ => 0.0,
+        }
+    }
+}
+
+/// On-screen keyboard geometry and buttons for a text prompt
+#[allow(clippy::type_complexity)]
+fn prompt_keys(panel: &(RectF, RectF), theme: &Theme) -> (Vec<(char, RectF)>, (RectF, RectF)) {
+    let (p, buttons) = panel;
+    let inner = p.inset(20.0);
+    let (_, rest) = inner.split_top(52.0);
+    let (field, rest) = rest.split_top(theme.px(48.0));
+    let _ = field;
+    // Keyboard occupies the remaining space above the buttons: 4 rows of
+    // 10 keys (A-Z, 0-9, space) + backspace
+    let kb = RectF::new(rest.x, rest.y + theme.px(8.0), rest.w, (buttons.y - rest.y - theme.px(16.0)).max(0.0));
+    let rows = 4usize;
+    let cols = 10usize;
+    let gap = theme.px(4.0);
+    let kw = (kb.w - gap * (cols as f32 - 1.0)) / cols as f32;
+    let kh = (kb.h - gap * (rows as f32 - 1.0)) / rows as f32;
+    let chars: Vec<char> = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".chars().collect();
+    let mut keys = Vec::new();
+    for (i, c) in chars.iter().enumerate() {
+        let row = i / cols;
+        let col = i % cols;
+        if row >= rows {
+            break;
+        }
+        let r = RectF::new(
+            kb.x + col as f32 * (kw + gap),
+            kb.y + row as f32 * (kh + gap),
+            kw,
+            kh,
+        );
+        keys.push((*c, r));
+    }
+    // Space and backspace fill the last row
+    let last_row_y = kb.y + (rows as f32 - 1.0) * (kh + gap);
+    let space_w = (kb.w - gap) * 0.62;
+    keys.push((' ', RectF::new(kb.x, last_row_y, space_w, kh)));
+    keys.push(('\u{8}', RectF::new(kb.x + space_w + gap, last_row_y, kb.w - space_w - gap, kh)));
+    let (ok, cancel) = buttons.split_left(buttons.w / 2.0 - theme.px(6.0));
+    (keys, (ok.inset_xy(theme.px(4.0), theme.px(4.0)), cancel.inset_xy(theme.px(4.0), theme.px(4.0))))
+}
+
+/// A small button look: fill + rounded border + centred label
+#[allow(clippy::too_many_arguments)]
+fn button(
+    canvas: &mut Canvas,
+    r: RectF,
+    label: &str,
+    active: bool,
+    accent: Colour,
+    theme: &Theme,
+) {
+    let bg = if active { accent } else { BUTTON };
+    let fg = if active { TEXT_ON_ACCENT } else { TEXT };
+    let radius = theme.radius() * 0.8;
+    canvas.fill_rounded(r, radius, bg);
+    if !active {
+        canvas.stroke_rounded(r, radius, BORDER);
+    }
+    let w = r.w.max(1.0);
+    let size = (r.h * 0.42).min((w * 0.9) / (label.chars().count().max(1) as f32 * 0.62)).max(theme.px(10.0));
+    canvas.text(label, r, FONT_SANS_BOLD, size, fg, Align::Center, VAlign::Middle);
+}
+
+impl Widget for EditorOverlay {
+    fn bounds(&self) -> RectF {
+        self.bounds
+    }
+
+    fn is_visible(&self) -> bool {
+        self.open
+    }
+
+    fn update(&mut self, _canvas: &mut Canvas) -> bool {
+        let mut changed = false;
+        if let Some(flag) = &self.open_flag
+            && flag.swap(false, std::sync::atomic::Ordering::SeqCst)
+            && !self.is_open()
+        {
+            self.open();
+            changed = true;
+        }
+        changed | self.state.poll()
+    }
+
+    fn on_pointer(&mut self, event: PointerEvent) {
+        match event.kind {
+            MouseEventType::Down => {
+                self.drag = None;
+                self.press(event.x, event.y);
+                // If a list screen was hit without a control, start a scroll
+                if self.drag.is_none() {
+                    match self.screen {
+                        Screen::Pedals
+                        | Screen::Boards
+                        | Screen::Browse { .. }
+                        | Screen::Controls { .. }
+                        | Screen::PickBoard { .. } => {
+                            let theme = self.theme();
+                            let (top, ..) = self.top_bar(&theme);
+                            if !top.contains(event.x, event.y) && self.max_scroll(&theme) > 0.0 {
+                                self.drag = Some(Drag::Scroll {
+                                    start_y: event.y,
+                                    start_scroll: self.scroll,
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            MouseEventType::Move => match self.drag.clone() {
+                Some(Drag::Scroll { start_y, start_scroll }) => {
+                    let theme = self.theme();
+                    let dy = event.y - start_y;
+                    self.scroll = (start_scroll - dy).clamp(0.0, self.max_scroll(&theme));
+                }
+                Some(Drag::Control { plugin, port, lane }) => {
+                    let Screen::Controls { board, .. } = self.screen.clone() else {
+                        return;
+                    };
+                    let (_, rows) = self.control_rows(&self.theme(), &board, plugin);
+                    let Some(r) = rows.get(port) else { return };
+                    let v = self.value_for_x(&r.port, &lane, event.x);
+                    self.state.set_param(&board, plugin, &r.port.symbol, v, false);
+                }
+                _ => {}
+            },
+            MouseEventType::Up => {
+                match self.drag.take() {
+                    Some(Drag::Control { plugin, port, .. }) => {
+                        // Send the final value immediately
+                        if let Screen::Controls { board, .. } = self.screen.clone() {
+                            let (_, rows) = self.control_rows(&self.theme(), &board, plugin);
+                            if let Some(r) = rows.get(port) {
+                                let v = self.param_value(&board, plugin, &r.port);
+                                self.state.set_param(&board, plugin, &r.port.symbol, v, true);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                self.drag_start = None;
+            }
+        }
+    }
+
+    fn paint(&mut self, canvas: &mut Canvas) {
+        let theme = canvas.theme();
+        let b = self.bounds;
+        let title_font = FONT_SANS_BOLD;
+        canvas.fill(b, BG);
+        // ---- top bar ----
+        let (top, back, undo, save, title) = self.top_bar(&theme);
+        canvas.fill(top, BAR_BG);
+        canvas.fill(RectF::new(0.0, top.bottom() - 1.0, b.w, 1.0), BORDER);
+        button(canvas, back, "< BACK", false, INFO, &theme);
+        let can_save = self.state.dirty();
+        button(canvas, undo, "UNDO", false, INFO, &theme);
+        button(canvas, save, "SAVE", can_save, GOOD, &theme);
+        let title_text = match &self.screen {
+            Screen::Pedals => "PEDALS".to_string(),
+            Screen::Boards => "BOARDS".to_string(),
+            Screen::Browse { board } => format!("ADD TO {board}"),
+            Screen::Controls { board, plugin } => {
+                let name = self.plugin_name(board, *plugin);
+                format!("{name}  —  {board}")
+            }
+            Screen::Prompt { title, .. } => title.clone(),
+            Screen::PickBoard { slot } => format!("BOARD ON SWITCH {slot}"),
+            Screen::PickColour { board } => format!("COLOUR OF {board}"),
+        };
+        canvas.text(&title_text, title, title_font, theme.font_heading(), TEXT, Align::Center, VAlign::Middle);
+        // status pill
+        if let EditorStatus::Busy = self.state.status {
+            let pill = RectF::new(title.right() - theme.px(150.0), title.y + theme.px(6.0), theme.px(140.0), title.h - theme.px(12.0));
+            canvas.fill_rounded(pill, theme.radius(), BUTTON_PRESSED);
+            canvas.text("APPLYING…", pill, FONT_SANS_BOLD, theme.font_small(), TEXT, Align::Center, VAlign::Middle);
+        } else if let Some(msg) = self.state.toast_text() {
+            let text = msg.to_string();
+            let pill = RectF::new(title.x, title.bottom() - theme.px(2.0), title.w, theme.px(24.0));
+            canvas.fill_rounded(RectF::new(pill.x + theme.px(8.0), pill.y, pill.w - theme.px(16.0), pill.h), 6.0, PANEL);
+            canvas.text(&text, pill, FONT_SANS_BOLD, theme.font_small(), if self.state.last_error.is_some() { WARN } else { TEXT }, Align::Center, VAlign::Middle);
+        }
+        // ---- screens ----
+        match self.screen.clone() {
+            Screen::Pedals => self.paint_pedals(canvas),
+            Screen::Boards => self.paint_boards(canvas),
+            Screen::Browse { board } => self.paint_browse(canvas, &board),
+            Screen::Controls { board, plugin } => self.paint_controls(canvas, &board, plugin),
+            Screen::Prompt { .. } => self.paint_prompt(canvas),
+            Screen::PickBoard { slot } => self.paint_pick_board(canvas, slot),
+            Screen::PickColour { board } => self.paint_pick_colour(canvas, &board),
+        }
+    }
+}
+
+impl EditorOverlay {
+    fn plugin_name(&self, board: &str, plugin: usize) -> String {
+        let uri = self
+            .state
+            .board(board)
+            .and_then(|b| b.plugins.get(plugin))
+            .map(|p| p.uri.clone());
+        uri.and_then(|u| {
+            self.state
+                .catalogue
+                .catalogue()
+                .and_then(|c| c.find(&u))
+                .map(|p| p.short_name())
+        })
+        .unwrap_or_else(|| "Plugin".to_string())
+    }
+
+    fn paint_pedals(&mut self, canvas: &mut Canvas) {
+        let theme = canvas.theme();
+        let body = self.body(&theme);
+        canvas.fill(body, BG);
+        let inner = body.inset_xy(theme.pad(), theme.gap());
+        let footer = RectF::new(inner.x, inner.bottom() - theme.px(56.0), inner.w, theme.px(56.0));
+        let list_top = inner.y;
+        // Clip rows to the list area by skipping rows outside; simple
+        let rows = self.pedal_rows(&theme);
+        let list_bottom = footer.y - theme.px(4.0);
+
+        for (row, slot) in rows {
+            if row.y >= list_bottom || row.bottom() <= list_top {
+                continue;
+            }
+            let selected = self.state.selected_slot == Some(slot);
+            let board_name = self.state.assignment.board_for(slot).map(str::to_string);
+            let board = board_name.as_deref().and_then(|n| self.state.board(n)).cloned();
+            let accent = board
+                .as_ref()
+                .and_then(|b| b.colour.as_deref())
+                .and_then(parse_colour)
+                .unwrap_or(ACCENT);
+            let radius = theme.radius();
+            canvas.fill_rounded(row, radius, if selected { PANEL } else { BAR_BG });
+            canvas.stroke_rounded(row, radius, if selected { accent } else { BORDER });
+            // Heading: switch number, board name, assignment state
+            let heading = RectF::new(row.x, row.y, row.w, theme.px(42.0));
+            let (num, rest) = heading.split_left(theme.px(40.0));
+            canvas.text(&slot.to_string(), num.inset_xy(theme.px(8.0), 0.0), FONT_SANS_BOLD, theme.font_heading(), if selected { accent } else { TEXT_DIM }, Align::Left, VAlign::Middle);
+            let name = board_name.clone().unwrap_or_else(|| "Empty".to_string());
+            let sub = if board.is_none() {
+                "tap to choose a board".to_string()
+            } else if selected {
+                "ACTIVE  •  selected switch".to_string()
+            } else {
+                format!("assigned  •  {} plugin(s)", board.as_ref().map(|b| b.plugins.len()).unwrap_or(0))
+            };
+            let name_rect = RectF::new(rest.x, rest.y + theme.px(2.0), rest.w - theme.px(320.0), theme.px(20.0));
+            canvas.text(&name, name_rect, FONT_SANS_BOLD, theme.font_body(), TEXT, Align::Left, VAlign::Middle);
+            let sub_rect = RectF::new(rest.x, rest.y + theme.px(20.0), rest.w - theme.px(320.0), theme.px(18.0));
+            canvas.text(&sub, sub_rect, FONT_SANS, theme.font_small(), if selected { GOOD } else { TEXT_DIM }, Align::Left, VAlign::Middle);
+            // Buttons: Assign..., Audition
+            let assign = RectF::new(row.right() - theme.px(208.0), row.y + theme.px(4.0), theme.px(96.0), theme.px(34.0));
+            let audition = RectF::new(assign.x - theme.px(108.0), assign.y, theme.px(100.0), assign.h);
+            let on_bus = board_name
+                .as_deref()
+                .is_some_and(|n| self.state.edit_bus.as_deref() == Some(n));
+            button(canvas, audition, if on_bus { "STOP" } else { "AUDITION" }, on_bus, GOOD, &theme);
+            button(canvas, assign, "ASSIGN…", false, INFO, &theme);
+            let Some(board) = board else { continue };
+            // Chips
+            let chips_y = row.y + theme.px(46.0) + theme.px(6.0);
+            let chip_w = theme.px(210.0);
+            let chip_gap = theme.px(8.0);
+            let avail_w = row.w - theme.px(8.0);
+            let per_row = ((avail_w + chip_gap) / (chip_w + chip_gap)).floor().max(1.0) as usize;
+            for (i, _plugin) in board.plugins.iter().enumerate() {
+                let col = i % per_row;
+                let line = i / per_row;
+                let chip = RectF::new(
+                    row.x + theme.px(8.0) + col as f32 * (chip_w + chip_gap),
+                    chips_y + line as f32 * (theme.px(CHIP_H) + theme.px(8.0)),
+                    chip_w,
+                    theme.px(CHIP_H),
+                );
+                if chip.bottom() > list_bottom {
+                    continue;
+                }
+                self.paint_chip(canvas, chip, i, &board.name);
+            }
+            // "+" chip
+            let idx = board.plugins.len();
+            let col = idx % per_row;
+            let line = idx / per_row;
+            let add = RectF::new(
+                row.x + theme.px(8.0) + col as f32 * (chip_w + chip_gap),
+                chips_y + line as f32 * (theme.px(CHIP_H) + theme.px(8.0)),
+                theme.px(120.0),
+                theme.px(CHIP_H),
+            );
+            if add.bottom() <= list_bottom {
+                button(canvas, add, "+ ADD", false, GOOD, &theme);
+            }
+        }
+        // Footer: Boards..., Audition, New board
+        let (b_boards, rest) = footer.split_left(theme.px(170.0));
+        let (rest, b_new) = rest.split_right(theme.px(170.0));
+        let (b_audition, _) = rest.inset_xy(theme.px(60.0), 0.0).split_left(theme.px(220.0));
+        button(canvas, b_boards.inset_xy(theme.px(4.0), theme.px(4.0)), "BOARDS…", false, INFO, &theme);
+        button(canvas, b_new.inset_xy(theme.px(4.0), theme.px(4.0)), "+ NEW BOARD", false, GOOD, &theme);
+        let bus = self.state.edit_bus.clone();
+        let listening = match &bus {
+            Some(n) => {
+                let muted = self.state.selected_slot.is_none()
+                    && self.state.assignment.slots.iter().all(|s| s.board.as_deref() != Some(n.as_str()));
+                (format!("AUDITIONING: {n}"), !muted)
+            }
+            None => ("AUDITION (edit bus)".to_string(), false),
+        };
+        button(canvas, b_audition.inset_xy(theme.px(4.0), theme.px(4.0)), &listening.0, listening.1 && self.state.edit_bus.is_some(), GOOD, &theme);
+    }
+
+    fn paint_chip(&self, canvas: &mut Canvas, chip: RectF, index: usize, board: &str) {
+        let theme = canvas.theme();
+        let uri = self
+            .state
+            .board(board)
+            .and_then(|b| b.plugins.get(index))
+            .map(|p| p.uri.clone());
+        let name = uri
+            .as_deref()
+            .map(|u| {
+                self.state
+                    .catalogue
+                    .catalogue()
+                    .and_then(|c| c.find(u).or_else(|| c.find_uri_suffix(u)))
+                    .map(|p| p.short_name())
+                    .unwrap_or_else(|| short_uri_name(u))
+            })
+            .unwrap_or_default();
+        canvas.fill_rounded(chip, theme.radius() * 0.8, BUTTON);
+        canvas.stroke_rounded(chip, theme.radius() * 0.8, BORDER);
+        let mv = theme.px(40.0);
+        let left = RectF::new(chip.x + 2.0, chip.y, mv - 4.0, chip.h);
+        let right = RectF::new(chip.x + mv, chip.y, mv - 4.0, chip.h);
+        canvas.text("◀", left, FONT_SANS_BOLD, theme.font_body(), TEXT_DIM, Align::Center, VAlign::Middle);
+        canvas.text("▶", right, FONT_SANS_BOLD, theme.font_body(), TEXT_DIM, Align::Center, VAlign::Middle);
+        let del_w = theme.px(48.0);
+        let del = RectF::new(chip.right() - del_w, chip.y, del_w - 2.0, chip.h);
+        canvas.text("✕", del, FONT_SANS_BOLD, theme.font_body(), WARN, Align::Center, VAlign::Middle);
+        let mid = RectF::new(chip.x + 2.0 * mv, chip.y, (chip.w - 2.0 * mv - del_w).max(0.0), chip.h);
+        // fit the name: drop the index prefix when long, ellipsis if needed
+        let label = fit_text(canvas, &format!("{}. {}", index + 1, name), &format!("{name}"), FONT_SANS_BOLD, theme.font_small(), mid.w);
+        canvas.text(&label, mid, FONT_SANS_BOLD, theme.font_small(), TEXT, Align::Left, VAlign::Middle);
+    }
+
+    fn paint_boards(&mut self, canvas: &mut Canvas) {
+        let theme = canvas.theme();
+        let body = self.body(&theme);
+        canvas.fill(body, BG);
+        let (list, buttons) = self.board_list(&theme);
+        if self.state.boards.is_empty() {
+            canvas.text("No boards yet — create one with + NEW BOARD", RectF::new(list.x, list.y + 40.0, list.w, 40.0), FONT_SANS_BOLD, theme.font_body(), TEXT_DIM, Align::Center, VAlign::Middle);
+        }
+        let row_h = theme.px(ROW_H);
+        let mut y = list.y - self.scroll;
+        let selected = self.selected_board_in_list();
+        for b in &self.state.boards {
+            if y + row_h > list.y && y < list.bottom() {
+                let cur = RectF::new(list.x, y, list.w, row_h - theme.px(8.0));
+                let accent = b.colour.as_deref().and_then(parse_colour).unwrap_or(ACCENT);
+                canvas.fill_rounded(cur, theme.radius(), if selected.as_deref() == Some(b.name.as_str()) { PANEL } else { BAR_BG });
+                canvas.stroke_rounded(cur, theme.radius(), BORDER);
+                // colour tile
+                let tile = RectF::new(cur.x + theme.px(8.0), cur.y + theme.px(8.0), theme.px(40.0), cur.h - theme.px(16.0));
+                let initials: String = b.name.chars().filter(|c| c.is_alphanumeric()).take(2).collect::<String>().to_uppercase();
+                canvas.fill_rounded(tile, theme.px(6.0), accent);
+                canvas.text(&initials, tile, FONT_SANS_BOLD, theme.font_body(), crate::effects::contrast_text(accent), Align::Center, VAlign::Middle);
+                let text_area = RectF::new(tile.right() + theme.px(10.0), cur.y, cur.w - tile.w - theme.px(230.0), cur.h);
+                let name = RectF::new(text_area.x, cur.y + theme.px(6.0), text_area.w, theme.px(24.0));
+                canvas.text(&b.name, name, FONT_SANS_BOLD, theme.font_body(), TEXT, Align::Left, VAlign::Middle);
+                let switches = self.state.assignment.switches_of(&b.name);
+                let sub = if switches.is_empty() {
+                    format!("Unassigned  •  {} plugin(s)", b.plugins.len())
+                } else {
+                    let list: Vec<String> = switches.iter().map(|s| format!("switch {s}")).collect();
+                    format!("Assigned to {}  •  {} plugin(s)", list.join(", "), b.plugins.len())
+                };
+                let sub_r = RectF::new(text_area.x, cur.y + theme.px(28.0), text_area.w, theme.px(22.0));
+                canvas.text(&sub, sub_r, FONT_SANS, theme.font_small(), if switches.is_empty() { TEXT_DIM } else { GOOD }, Align::Left, VAlign::Middle);
+                let (row_main, row_right) = cur.split_right(theme.px(200.0));
+                let _ = row_main;
+                let (aud, ren) = row_right.split_left(theme.px(96.0));
+                let on_bus = self.state.edit_bus.as_deref() == Some(b.name.as_str());
+                button(canvas, aud.inset_xy(theme.px(2.0), theme.px(8.0)), if on_bus { "STOP" } else { "AUDITION" }, on_bus, GOOD, &theme);
+                button(canvas, ren.inset_xy(theme.px(2.0), theme.px(8.0)), "RENAME", false, INFO, &theme);
+            }
+            y += row_h;
+        }
+        // Buttons under the list
+        let (b_new, rest) = buttons.split_left(theme.px(150.0));
+        let (rest, b_del) = rest.split_right(theme.px(150.0));
+        let (rest, b_ren) = rest.split_right(theme.px(150.0));
+        let (b_dup, _) = rest.split_left(theme.px(170.0));
+        button(canvas, b_new.inset_xy(theme.px(4.0), theme.px(4.0)), "+ NEW", false, GOOD, &theme);
+        button(canvas, b_dup.inset_xy(theme.px(4.0), theme.px(4.0)), "DUPLICATE", false, INFO, &theme);
+        button(canvas, b_ren.inset_xy(theme.px(4.0), theme.px(4.0)), "RENAME", false, INFO, &theme);
+        button(canvas, b_del.inset_xy(theme.px(4.0), theme.px(4.0)), "DELETE", false, WARN, &theme);
+    }
+
+    fn paint_browse(&mut self, canvas: &mut Canvas, board: &str) {
+        let theme = canvas.theme();
+        let body = self.body(&theme);
+        canvas.fill(body, BG);
+        let inner = body.inset_xy(theme.pad(), theme.gap());
+        let (top, _rest) = inner.split_top(theme.px(104.0));
+        // chips
+        let chip_count = CHIPS.len();
+        let gap = theme.px(6.0);
+        let cw = (top.w - gap * (chip_count as f32 - 1.0)) / chip_count as f32;
+        for (i, chip) in CHIPS.iter().enumerate() {
+            let r = RectF::new(top.x + i as f32 * (cw + gap), top.y, cw, theme.px(44.0));
+            button(canvas, r.inset_xy(theme.px(2.0), theme.px(2.0)), chip, i == self.browse_chip, INFO, &theme);
+        }
+        // search field and SEARCH button (opens the on-screen keyboard prompt)
+        let (field, search_btn) = self.browse_search(&theme, &top);
+        canvas.fill_rounded(field, theme.radius() * 0.8, RECESSED);
+        canvas.stroke_rounded(field, theme.radius() * 0.8, BORDER);
+        let q = if self.browse_query.is_empty() {
+            "Filter by name, author or type…".to_string()
+        } else {
+            self.browse_query.clone()
+        };
+        let q = fit_text(canvas, &q, &q, FONT_SANS, theme.font_body(), field.w - theme.px(24.0));
+        canvas.text(&q, field.inset_xy(theme.px(12.0), 0.0), FONT_SANS, theme.font_body(), if self.browse_query.is_empty() { TEXT_DIM } else { TEXT }, Align::Left, VAlign::Middle);
+        button(canvas, search_btn, "SEARCH", false, INFO, &theme);
+        let list = _rest;
+        match &self.state.catalogue.state {
+            crate::lv2::catalogue::CatalogueState::Idle | crate::lv2::catalogue::CatalogueState::Scanning => {
+                canvas.text("Scanning plugins…", list, FONT_SANS_BOLD, theme.font_heading(), TEXT, Align::Center, VAlign::Middle);
+                return;
+            }
+            crate::lv2::catalogue::CatalogueState::Empty(e) => {
+                canvas.text(e, list, FONT_SANS_BOLD, theme.font_body(), WARN, Align::Center, VAlign::Middle);
+                return;
+            }
+            _ => {}
+        }
+        let Some(cat) = self.state.catalogue.catalogue() else {
+            return;
+        };
+        let chip = CHIPS[self.browse_chip.min(CHIPS.len() - 1)];
+        let plugins: Vec<&CataloguePlugin> = cat.search(chip, &self.browse_query);
+        if plugins.is_empty() {
+            canvas.text("No matching plugins", list, FONT_SANS_BOLD, theme.font_body(), TEXT_DIM, Align::Center, VAlign::Middle);
+        }
+        let row_h = theme.px(ROW_H);
+        let mut y = list.y - self.scroll;
+        for p in plugins {
+            if y + row_h > list.y && y < list.bottom() {
+                let row = RectF::new(list.x, y, list.w, row_h - theme.px(6.0));
+                canvas.fill_rounded(row, theme.radius(), BAR_BG);
+                canvas.stroke_rounded(row, theme.radius(), BORDER);
+                // thumbnail or initials tile
+                let tile = RectF::new(row.x + theme.px(8.0), row.y + theme.px(6.0), row.h - theme.px(12.0), row.h - theme.px(12.0));
+                paint_plugin_tile(canvas, tile, p);
+                let text = RectF::new(tile.right() + theme.px(12.0), row.y, row.w - tile.w - theme.px(30.0), row.h);
+                let name = RectF::new(text.x, row.y + theme.px(6.0), text.w, theme.px(26.0));
+                canvas.text(&p.name, name, FONT_SANS_BOLD, theme.font_body(), TEXT, Align::Left, VAlign::Middle);
+                let sub = RectF::new(text.x, row.y + theme.px(30.0), text.w, theme.px(20.0));
+                let line = if p.author.is_empty() { p.chip().to_string() } else { format!("{}  •  {}", p.author, p.chip()) };
+                canvas.text(&line, sub, FONT_SANS, theme.font_small(), TEXT_DIM, Align::Left, VAlign::Middle);
+                // add hint
+                let add_r = RectF::new(row.right() - theme.px(110.0), row.y + theme.px(10.0), theme.px(100.0), row.h - theme.px(20.0));
+                button(canvas, add_r, "+ ADD", true, GOOD, &theme);
+            }
+            y += row_h;
+        }
+        let _ = board;
+    }
+
+    fn paint_controls(&mut self, canvas: &mut Canvas, board: &str, plugin: usize) {
+        let theme = canvas.theme();
+        let body = self.body(&theme);
+        canvas.fill(body, BG);
+        let (list, rows) = self.control_rows(&theme, board, plugin);
+        let inner = body.inset_xy(theme.pad(), theme.gap());
+        let footer = RectF::new(inner.x, inner.bottom() - theme.px(64.0), inner.w, theme.px(64.0));
+        // Find the plugin in the board
+        let Some(p) = self.state.board(board).and_then(|b| b.plugins.get(plugin)).cloned() else {
+            canvas.text("Plugin not found", list, FONT_SANS_BOLD, theme.font_body(), WARN, Align::Center, VAlign::Middle);
+            return;
+        };
+        let cp = self
+            .state
+            .catalogue
+            .catalogue()
+            .and_then(|c| c.find(&p.uri).or_else(|| c.find_uri_suffix(&p.uri)).cloned());
+        if cp.is_none() {
+            let msg = match &self.state.catalogue.state {
+                crate::lv2::catalogue::CatalogueState::Scanning => "Scanning plugins…".to_string(),
+                crate::lv2::catalogue::CatalogueState::Empty(e) => e.clone(),
+                _ => format!("Plugin metadata not found:\n{}", p.uri),
+            };
+            canvas.text(&msg, list, FONT_SANS_BOLD, theme.font_body(), TEXT_DIM, Align::Center, VAlign::Middle);
+        }
+        for r in &rows {
+            if r.row.bottom() <= list.y || r.row.y >= list.bottom() {
+                continue;
+            }
+            let value = self.param_value(board, plugin, &r.port);
+            canvas.fill_rounded(r.row, theme.radius() * 0.8, BAR_BG);
+            canvas.stroke_rounded(r.row, theme.radius() * 0.8, BORDER);
+            let (label_area, lane_area) = r.row.split_left(theme.px(190.0));
+            let _ = lane_area;
+            canvas.text(&r.port.name, label_area.inset_xy(theme.px(12.0), 0.0), FONT_SANS_BOLD, theme.font_body(), TEXT, Align::Left, VAlign::Middle);
+            if r.port.toggled {
+                // Toggle switch drawn in the lane start
+                let t = RectF::new(r.lane.x, r.row.center_y() - theme.px(18.0), theme.px(84.0), theme.px(36.0));
+                let on = value >= 0.5;
+                let tr = t.h / 2.0;
+                canvas.fill_rounded(t, tr, if on { GOOD } else { RECESSED });
+                canvas.stroke_rounded(t, tr, BORDER);
+                let knob_x = if on { t.right() - tr } else { t.x + tr };
+                canvas.fill_circle(knob_x, t.center_y(), tr - theme.px(5.0), TEXT);
+                canvas.text(if on { "ON" } else { "OFF" }, RectF::new(t.right() + theme.px(10.0), t.y, theme.px(70.0), t.h), FONT_SANS_BOLD, theme.font_body(), if on { TEXT } else { TEXT_DIM }, Align::Left, VAlign::Middle);
+            } else if r.port.integer {
+                // -/+ stepper
+                let step = ((r.port.max - r.port.min) / 8.0).max(1.0).round();
+                let minus = RectF::new(r.lane.x, r.lane.y, theme.px(56.0), r.lane.h);
+                let plus = RectF::new(r.lane.right() - theme.px(56.0), r.lane.y, theme.px(56.0), r.lane.h);
+                button(canvas, minus, "−", false, INFO, &theme);
+                button(canvas, plus, "+", false, INFO, &theme);
+                let mid = RectF::new(minus.right(), r.lane.y, plus.x - minus.right(), r.lane.h);
+                canvas.text(&r.port.format_value(value), mid, FONT_SANS_BOLD, theme.font_body(), TEXT, Align::Center, VAlign::Middle);
+                let _ = step;
+            } else {
+                // Slider: filled track + thumb
+                let lane = r.lane;
+                let bar_h = theme.px(14.0).min(lane.h);
+                let track = RectF::new(lane.x, lane.center_y() - bar_h / 2.0, lane.w, bar_h);
+                canvas.fill_rounded(track, bar_h / 2.0, RECESSED);
+                let t = r.port.value_to_pos(value);
+                let filled = RectF::new(track.x, track.y, track.w * t, track.h);
+                if filled.w > 0.0 {
+                    canvas.fill_rounded(filled, bar_h / 2.0, ACCENT);
+                }
+                let thumb_w = theme.px(16.0);
+                let thumb = RectF::new(
+                    (track.x + track.w * t - thumb_w / 2.0).clamp(track.x, track.right() - thumb_w),
+                    track.y - theme.px(8.0),
+                    thumb_w,
+                    track.h + theme.px(16.0),
+                );
+                canvas.fill_rounded(thumb, thumb_w / 2.0, WHITE);
+                // value text at the right of the lane
+                canvas.text(&r.port.format_value(value), RectF::new(lane.x, r.row.y - theme.px(2.0), lane.w, theme.px(14.0)), FONT_SANS_BOLD, theme.font_small(), TEXT_DIM, Align::Right, VAlign::Middle);
+            }
+            // Reset button
+            button(canvas, r.reset, "↺", false, INFO, &theme);
+        }
+        // Footer: audition state
+        let on_bus = self.state.edit_bus.as_deref() == Some(board);
+        let assigned = self.state.board_assigned(board);
+        let (msg, colour) = if on_bus {
+            (format!("AUDITIONING: {board} audible on the edit bus"), GOOD)
+        } else if assigned {
+            (format!("{board} is on a switch — tap AUDITION to hear it while editing"), TEXT_DIM)
+        } else {
+            (format!("{board} is unassigned — tap AUDITION to hear it; changes are saved on SAVE"), TEXT_DIM)
+        };
+        let aud_btn = RectF::new(footer.right() - theme.px(160.0), footer.y + theme.px(4.0), theme.px(150.0), footer.h - theme.px(8.0));
+        let msg_r = RectF::new(footer.x, footer.y, (aud_btn.x - footer.x - theme.px(8.0)).max(0.0), footer.h);
+        canvas.text(&msg, msg_r, FONT_SANS_BOLD, theme.font_small(), colour, Align::Left, VAlign::Middle);
+        let status = self.state.status.clone();
+        if matches!(status, EditorStatus::Busy) {
+            canvas.text("APPLYING…", aud_btn, FONT_SANS_BOLD, theme.font_small(), TEXT, Align::Center, VAlign::Middle);
+        }
+        button(canvas, aud_btn, if on_bus { "STOP AUDITION" } else { "AUDITION" }, on_bus, GOOD, &theme);
+        if let Some(err) = &self.state.last_error
+            && !matches!(status, EditorStatus::Ready)
+        {
+            let err = fit_text(canvas, err, err, FONT_SANS_BOLD, theme.font_small(), msg_r.w);
+            canvas.text(&err, msg_r, FONT_SANS_BOLD, theme.font_small(), WARN, Align::Left, VAlign::Middle);
+        }
+    }
+
+    fn paint_prompt(&mut self, canvas: &mut Canvas) {
+        let theme = canvas.theme();
+        canvas.fill(self.bounds, [0x08, 0x09, 0x0c, 0xf0]);
+        let (panel, buttons) = self.prompt_panel();
+        canvas.fill_rounded(panel, theme.radius(), BAR_BG);
+        canvas.stroke_rounded(panel, theme.radius(), BORDER);
+        let Screen::Prompt { title, text, kind, .. } = self.screen.clone() else { unreachable!() };
+        let inner = panel.inset(20.0);
+        let (title_r, rest) = inner.split_top(52.0);
+        canvas.text(&title, title_r, FONT_SANS_BOLD, theme.font_heading(), TEXT, Align::Left, VAlign::Middle);
+        if kind == PromptKind::SaveDiscardCancel {
+            canvas.text(&text, rest, FONT_SANS, theme.font_body(), TEXT_DIM, Align::Left, VAlign::Top);
+            let cols = buttons.columns(3, theme.px(12.0));
+            button(canvas, cols[0].inset_xy(theme.px(4.0), theme.px(4.0)), "SAVE", true, GOOD, &theme);
+            button(canvas, cols[1].inset_xy(theme.px(4.0), theme.px(4.0)), "DISCARD", false, WARN, &theme);
+            button(canvas, cols[2].inset_xy(theme.px(4.0), theme.px(4.0)), "CANCEL", false, INFO, &theme);
+            return;
+        }
+        if kind == PromptKind::Confirm {
+            canvas.text(&text, rest, FONT_SANS, theme.font_body(), TEXT_DIM, Align::Left, VAlign::Top);
+            let (ok, cancel) = buttons.split_left(buttons.w / 2.0 - theme.px(6.0));
+            button(canvas, ok.inset_xy(theme.px(4.0), theme.px(4.0)), "YES", true, WARN, &theme);
+            button(canvas, cancel.inset_xy(theme.px(4.0), theme.px(4.0)), "NO", false, INFO, &theme);
+            return;
+        }
+        // Text prompt: field + keyboard + OK/Cancel
+        let (field, rest) = rest.split_top(theme.px(48.0));
+        canvas.fill_rounded(field, theme.radius() * 0.8, RECESSED);
+        canvas.stroke_rounded(field, theme.radius() * 0.8, BORDER);
+        canvas.text(&self.prompt_text, field.inset_xy(theme.px(10.0), 0.0), FONT_SANS_BOLD, theme.font_body(), TEXT, Align::Left, VAlign::Middle);
+        let _ = rest;
+        let (keys, (ok, cancel)) = prompt_keys(&(panel, buttons), &theme);
+        for (ch, r) in keys {
+            let label = match ch {
+                '\u{8}' => "⌫".to_string(),
+                c => c.to_string(),
+            };
+            button(canvas, r, &label, false, INFO, &theme);
+        }
+        button(canvas, ok, "OK", true, GOOD, &theme);
+        button(canvas, cancel, "CANCEL", false, INFO, &theme);
+    }
+
+    fn paint_pick_board(&mut self, canvas: &mut Canvas, slot: u8) {
+        let theme = canvas.theme();
+        let body = self.body(&theme);
+        canvas.fill(body, BG);
+        let list = self.pick_list(&theme);
+        let row_h = theme.px(ROW_H);
+        let mut y = list.y - self.scroll;
+        let current = self.state.assignment.board_for(slot).map(str::to_string);
+        let empty = RectF::new(list.x, y, list.w, row_h - theme.px(6.0));
+        button(canvas, empty.inset_xy(theme.px(2.0), theme.px(2.0)), "EMPTY (silent switch)", current.is_none(), INFO, &theme);
+        y += row_h;
+        for b in &self.state.boards {
+            if y + row_h > list.y && y < list.bottom() {
+                let row = RectF::new(list.x, y, list.w, row_h - theme.px(6.0));
+                let cur = current.as_deref() == Some(b.name.as_str());
+                button(canvas, row.inset_xy(theme.px(2.0), theme.px(2.0)), &format!("{}  ({} plugin(s))", b.name, b.plugins.len()), cur, ACCENT, &theme);
+            }
+            y += row_h;
+        }
+    }
+
+    fn paint_pick_colour(&mut self, canvas: &mut Canvas, board: &str) {
+        let theme = canvas.theme();
+        canvas.fill(self.bounds, [0x08, 0x09, 0x0c, 0xf0]);
+        let (cells, none) = self.colour_cells(&theme);
+        // Panel background around the cells: use the bounding box
+        let mut all: Vec<&RectF> = cells.iter().map(|(_, r)| r).collect();
+        all.push(&none);
+        let x0 = all.iter().map(|r| r.x).fold(f32::INFINITY, f32::min);
+        let y0 = all.iter().map(|r| r.y).fold(f32::INFINITY, f32::min) - theme.px(80.0);
+        let x1 = all.iter().map(|r| r.right()).fold(f32::NEG_INFINITY, f32::max);
+        let y1 = all.iter().map(|r| r.bottom()).fold(f32::NEG_INFINITY, f32::max);
+        let panel = RectF::new(x0 - theme.px(20.0), y0, x1 - x0 + theme.px(40.0), y1 - y0 + theme.px(20.0));
+        canvas.fill_rounded(panel, theme.radius(), BAR_BG);
+        canvas.stroke_rounded(panel, theme.radius(), BORDER);
+        canvas.text(&format!("COLOUR OF {board}"), RectF::new(x0, y0 + theme.px(10.0), x1 - x0, theme.px(48.0)), FONT_SANS_BOLD, theme.font_heading(), TEXT, Align::Left, VAlign::Middle);
+        let current = self.state.board(board).and_then(|b| b.colour.clone());
+        for (colour, r) in cells {
+            let c = parse_colour(&colour).unwrap_or(ACCENT);
+            canvas.fill_rounded(r, theme.radius(), c);
+            if current.as_deref() == Some(colour.as_str()) {
+                canvas.stroke_rounded(r, theme.radius(), WHITE);
+                canvas.stroke_rounded(r.inset(2.0), theme.radius(), WHITE);
+            }
+        }
+        button(canvas, none, "NO COLOUR", current.is_none(), INFO, &theme);
+    }
+}
+
+/// A plugin thumbnail or an initials tile
+fn paint_plugin_tile(canvas: &mut Canvas, tile: RectF, p: &CataloguePlugin) {
+    let theme = canvas.theme();
+    let colour = match p.chip() {
+        "Distortion" => [0xe5, 0x53, 0x53, 0xff],
+        "Delay" => [0x3d, 0xa5, 0xff, 0xff],
+        "Reverb" => [0x7a, 0x5c, 0xff, 0xff],
+        "Modulation" => [0x2e, 0xb8, 0x72, 0xff],
+        "Dynamics" => [0xe5, 0xa5, 0x3d, 0xff],
+        _ => [0x5a, 0x64, 0x76, 0xff],
+    };
+    canvas.fill_rounded(tile, theme.px(6.0), colour);
+    let initials: String = p
+        .name
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .take(2)
+        .collect::<String>()
+        .to_uppercase();
+    canvas.text(&initials, tile, FONT_SANS_BOLD, theme.font_body(), crate::effects::contrast_text(colour), Align::Center, VAlign::Middle);
+}
+
+/// Fit `preferred` into `max_w` at the given font/size: fall back to `short`,
+/// then truncate with an ellipsis
+pub fn fit_text(canvas: &mut Canvas, preferred: &str, short: &str, font: &str, size: f32, max_w: f32) -> String {
+    if canvas.text_width(preferred, font, size) <= max_w {
+        return preferred.to_string();
+    }
+    if canvas.text_width(short, font, size) <= max_w {
+        return short.to_string();
+    }
+    let mut s: String = short.to_string();
+    while s.chars().count() > 1 && canvas.text_width(&format!("{s}…"), font, size) > max_w {
+        s.pop();
+    }
+    format!("{s}…")
+}
+
+/// A readable short name from a plugin URI when the catalogue does not know it
+pub fn short_uri_name(uri: &str) -> String {
+    uri.rsplit(['#', '/']).next().unwrap_or(uri).trim_matches('_').to_string()
+}
+
+/// Names for the main screen's cards derived from the active assignment
+/// (kept so the Live cards show the board names from `switches.json`)
+pub fn names_from_boards(assignment: &pedal_state::SwitchAssignment, boards: &[Board]) -> SlotNames {
+    let mut names = SlotNames::new();
+    for s in &assignment.slots {
+        if let Some(b) = s.board.as_deref().and_then(|n| boards.iter().find(|b| b.name == n)) {
+            names.insert(
+                s.slot,
+                pedal_state::SlotName {
+                    name: b.name.clone(),
+                    colour: b.colour.clone(),
+                },
+            );
+        }
+    }
+    names
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("qzn3t-ovl-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("boards")).unwrap();
+        std::fs::write(dir.join("pedal.cfg"), "j LV2 1 pedal_1\nj LV2 2 pedal_2\n").unwrap();
+        dir
+    }
+
+    #[test]
+    fn short_names_and_prompt_keys() {
+        assert_eq!(short_uri_name("http://x/y#_bossds1_"), "bossds1");
+        assert_eq!(short_uri_name("http://x/y#ts9sim"), "ts9sim");
+        let theme = Theme::new(1280, 640);
+        let panel = (RectF::new(100.0, 100.0, 600.0, 400.0), RectF::new(120.0, 440.0, 560.0, 56.0));
+        let (keys, (ok, cancel)) = prompt_keys(&panel, &theme);
+        assert!(keys.iter().any(|(c, _)| *c == 'A'));
+        assert!(keys.iter().any(|(c, _)| *c == '9'));
+        assert!(keys.iter().any(|(c, _)| *c == '\u{8}'));
+        assert!(ok.w < cancel.x + 1.0);
+    }
+
+    #[test]
+    fn names_and_colours_cover_every_switch() {
+        use pedal_state::{Board, Plugin, SwitchAssignment, SwitchSlot};
+        let a = SwitchAssignment {
+            version: 1,
+            slots: vec![
+                SwitchSlot { slot: 1, board: Some("A".into()) },
+                SwitchSlot { slot: 2, board: None },
+            ],
+        };
+        let boards = vec![Board {
+            version: 1,
+            name: "A".into(),
+            colour: Some("#112233".into()),
+            plugins: vec![Plugin { uri: "http://x".into(), params: Default::default() }],
+            pipes: vec![],
+        }];
+        let names = names_from_boards(&a, &boards);
+        assert_eq!(names[&1].name, "A");
+        assert!(!names.contains_key(&2));
+    }
+
+    #[test]
+    fn overlay_visibility_follows_state_open() {
+        let dir = temp_dir("vis");
+        let state = EditorState::load(&dir, "127.0.0.1:1");
+        let mut ov = EditorOverlay::new(RectF::new(0.0, 0.0, 1280.0, 640.0), state);
+        assert!(!ov.is_visible());
+        ov.open();
+        assert!(ov.is_visible());
+        ov.open = false;
+        assert!(!ov.is_visible());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

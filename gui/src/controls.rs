@@ -135,6 +135,12 @@ pub struct ModeToggle {
     pending: Option<Receiver<bool>>,
     feedback: ToggleFeedback,
     pub health: Arc<std::sync::Mutex<DriverHealth>>,
+    /// Shared flag set to `true` when the EDIT half is tapped and the local
+    /// editor should open (the editor overlay polls and clears it)
+    pub editor_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// When true, tapping EDIT only sets `editor_flag` — the audio keeps
+    /// running and the mode command is not run
+    pub editor_enabled: bool,
 }
 
 impl ModeToggle {
@@ -205,6 +211,8 @@ impl ModeToggle {
             pending: None,
             feedback: ToggleFeedback::Idle,
             health,
+            editor_flag: None,
+            editor_enabled: false,
         }
     }
 
@@ -272,6 +280,18 @@ impl Widget for ModeToggle {
             MouseEventType::Down => self.pressed = true,
             MouseEventType::Up => {
                 if self.mouse_in && self.pressed && !self.busy {
+                    if self.editor_enabled && self.mode.is_live() {
+                        // Tap on EDIT: open the local editor overlay on the
+                        // running host; the audio and the Live mode stay as
+                        // they are.
+                        if let Some(flag) = &self.editor_flag {
+                            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                            self.pressed = false;
+                            return;
+                        }
+                        self.pressed = false;
+                        return;
+                    }
                     let before = self.mode;
                     self.mode = self.mode.toggled();
                     eprintln!(

@@ -69,6 +69,12 @@ foreach my $fn (readdir($dir)){
     $fn =~ /^\./ and next;
     $fn eq 'README.md' and next;
     my $path_to_delete = $pedal_dir .'/'. $fn;
+    ## `boards/` holds the local LV2 editor's pedalboard files and
+    ## `switches.json` the switch assignment: they are inputs, not generated
+    ## output, so keep them (the editor rewrites Initialise/pedal_N/.names
+    ## itself on SAVE; cfgEffects only regenerates from the mod-ui boards).
+    next if $fn eq 'boards' or $fn eq 'switches.json';
+    next if -d $path_to_delete;
     unlink($path_to_delete) or die "$!: $path_to_delete";
 }
 

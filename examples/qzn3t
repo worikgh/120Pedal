@@ -17,8 +17,9 @@ One20PedalHome=$(dirname "$SCRIPT_DIR")
 cd "${MOD_HOST_HOME}" || { echo "Failed to cd to ${MOD_HOST_HOME}"; exit 1; }
 
 pkill -x mod-host || true  # Prevent exit if process not found
+pkill -x pd || true        # Stop the old mixer before starting the new one
 
-make || { echo "Error examples/qzn3t Make failed for mod-host"; exit 1; }
+make || { echo "Error examples/qzn3t: Make failed for mod-host"; exit 1; }
 
 export LV2_PATH=/var/modep/lv2
 
@@ -35,10 +36,22 @@ if ! pgrep mod-host 2>/dev/null; then
     exit 1
 fi
 
-# Start the mixer
-pd -jack -jackname qzn3t_mixer  -inchannels 4 -outchannels 1 -r 48000 -realtime  -stderr -send "pd dsp 1" -nomidi  -nojackconnect  -nogui ${One20PedalHome}/qzn3t_mixer_4_1.pd &
-
 cd "${One20PedalHome}" || { echo "Error examples/qzn3t: Failed to cd to ${One20PedalHome}"; exit 1; }
+
+# Start the mixer.  Inputs 1..8 are the switch channels (one per foot switch);
+# input 9 is the edit bus (audition) channel the local LV2 editor uses to play
+# a board end-to-end while editing it (see qzn3t_mixer_8_1.pd and the editor
+# plan).  With the 4-switch SINCO pedal only channels 1..4 are connected by
+# cfgEffects; the others stay silent.
+pd -jack -jackname qzn3t_mixer  -inchannels 9 -outchannels 1 -r 48000 -realtime  -stderr -send "pd dsp 1" -nomidi  -nojackconnect  -nogui ${One20PedalHome}/qzn3t_mixer_8_1.pd &
+
+# Wait for the mixer's Jack ports to appear
+for _ in $(seq 1 50); do
+    if jack_lsp -c qzn3t_mixer:input_9 >/dev/null 2>&1; then
+        break
+    fi
+    sleep 0.1
+done
 
 # Get the script's directory,
 THISDIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)

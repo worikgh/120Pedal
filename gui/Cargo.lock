@@ -594,6 +594,8 @@ dependencies = [
  "qzn3t_tuner",
  "rand 0.9.2",
  "rosc",
+ "serde",
+ "serde_json",
  "simple",
  "sysinfo",
 ]
