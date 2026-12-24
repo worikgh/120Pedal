@@ -453,6 +453,32 @@ the audio is never stopped and `mod-host` is not restarted:
 - The **edit bus** is mixer input 9 (`qzn3t_mixer_8_1.pd`); it never changes
   `.state` or the foot-switch routing.  `--mod-ui` keeps the old
   `qzn3t_mod_ui.sh` path when EDIT is tapped.
+
+### The three modes (LIVE / EDIT / WEB)
+
+The top-bar toggle has three segments:
+
+- **LIVE** — the pedal is running (`examples/qzn3t`): foot switches, volumes,
+  tuner, mute.
+- **EDIT** — the local touch-screen editor overlay above; the audio keeps
+  running (no mode command is run).  Tapping EDIT again reopens the overlay.
+- **WEB** — the old `mod-ui` path (`examples/mod-ui` via `qzn3t_mod_ui.sh
+  web`): `mod-host`/`pd` are stopped, `modep-mod-ui` is started and LV2
+  plugins are edited from a browser (phone/laptop) as 120Pedal used to do.
+  While Web mode is active the Pi's screen shows a full-screen **Web
+  overlay** (`gui/src/web_mode.rs`) with the data a browser user is changing:
+  whether `mod-ui`/`mod-host` are running, the browser URL
+  (`http://<hostname>/`), the pedalboard loaded in `mod-host` with its plugin
+  chain (names and `ingen:value` control values from the board's `.ttl`),
+  and every stored pedalboard from `/var/modep/pedalboards`
+  (`<name>.pedalboard/<name>.ttl`, or plain `.ttl` files).  The overlay polls
+  files/systemd/mod-host on a background thread every 2 s.  Its **LIVE**
+  button switches back to Live (runs the mode command with `true`).
+
+`qzn3t_mod_ui.sh` accepts `true` (Live), `false` (old EDIT → mod-ui) and
+`web` (Web).  A `-c` command that does not know `web` (a custom script) can
+treat it like `false`; `examples/mod-ui` is what it runs.
+
 - Building needs the C compiler and `pkg-config` with `lilv-0`
   (`liblilv-dev`) for the `lv2-catalogue` helper (built next to `qzn3t-gui`).
 
@@ -473,8 +499,12 @@ Checklist after a GUI change (run on the Pi with the touch screen):
    an invalid `.state` stops the GUI with the reason on screen.
 5. **Bad files at start-up** — stop the GUI, corrupt `PEDALS/.state` or
    `PEDALS/.names`, start it: `Cannot start 120Pedal` with the reason; fix and restart.
-6. **Edit/Live switch** — tap EDIT (starts `mod-ui`, stops the MIDI driver), then
-   LIVE again; a failing `-c` command shows `SWITCH FAILED` and keeps the old mode.
+6. **Mode toggle (LIVE / EDIT / WEB)** — tap EDIT: the local editor overlay
+   opens on the running audio; tap LIVE to close it.  Tap WEB: `mod-ui`
+   starts (`mod-host`/`pd` stopped) and the Web overlay shows the browser
+   URL, the loaded pedalboard and the stored boards; tap its LIVE button to
+   go back to the pedal.  A failing `-c` command shows `SWITCH FAILED` and
+   returns to the previous mode.
 7. **Settings** — master volume moves the mixer level and persists in
    `PEDALS/.settings`; the brightness slider dims/brightens the panel and the
    value survives a restart; tuner off shows `TUNER OFF` everywhere.

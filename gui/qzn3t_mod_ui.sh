@@ -1,7 +1,15 @@
 #!/bin/sh
 
 ## Utility to switch between `mod-ui` and `qzn3t`.  Used by the GUI
-## front end
+## front end.
+##
+## Arguments:
+##   true   start 120Pedal (examples/qzn3t): mod-host, mixer, effects, MIDI
+##   false  start mod-ui for editing (examples/mod-ui): the old single-mode
+##          EDIT path (also used when `--mod-ui` is passed to qzn3t-gui)
+##   web    start mod-ui and stay in WEB mode: the stock `mod-ui` pedalboards
+##          editor is used from a browser while the Pi's screen shows the
+##          Web-mode overlay (`gui/src/web_mode.rs`)
 
 # -e: Exit immediately if any command fails
 # -u: Treat unset variables as an error
@@ -11,7 +19,7 @@ echo DBG qzn3t_mod_ui.sh: Start
 
 # Validate arguments
 if [ $# -ne 1 ]; then
-    echo "Usage: $0 [true|false]" >&2
+    echo "Usage: $0 [true|false|web]" >&2
     exit 1
 fi
 
@@ -44,14 +52,14 @@ case "$COMMAND" in
 	    exit 1
 	fi
 	;;
-    false)
+    false|web)
 	if ! "$RUN_MODUI"; then
 	    echo "Error qzn3t_mod_ui.sh: Failed to run ${RUN_MODUI}" >&2
 	    exit 1
 	fi
 	;;
     *)
-	echo "Error qzn3t_mod_ui.sh: Usage: $0 [true|false]" >&2
+	echo "Error qzn3t_mod_ui.sh: Usage: $0 [true|false|web]" >&2
 	exit 1
 	;;
 esac

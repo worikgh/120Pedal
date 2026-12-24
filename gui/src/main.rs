@@ -31,6 +31,7 @@ mod send_osc;
 mod settings;
 mod theme;
 mod tuner;
+mod web_mode;
 mod widget;
 
 use input::PointerEvent;
@@ -259,6 +260,18 @@ struct CmdArgs {
         help = "Use the old mod-ui path when EDIT is tapped (the editor is the default)"
     )]
     pub mod_ui: bool,
+
+    #[arg(
+        long,
+        help = "With --screenshot: open the Web (mod-ui) overlay"
+    )]
+    pub web: bool,
+
+    #[arg(
+        long,
+        help = "Pedalboard directory the Web overlay reads (default: $MOD_UI_PEDALBOARDS_DIR or /var/modep/pedalboards)"
+    )]
+    pub mod_ui_pedalboards: Option<PathBuf>,
 
     #[arg(
         long,
@@ -514,6 +527,10 @@ fn check_command(command: &str) -> Option<String> {
 fn inner_main() -> Result<(), Box<dyn Error>> {
     let mut args = CmdArgs::parse();
     set_pedals_dir(args.pedals_dir.take())?;
+    if let Some(dir) = args.mod_ui_pedalboards.take() {
+        // SAFETY: called before any other threads are started
+        unsafe { env::set_var("MOD_UI_PEDALBOARDS_DIR", dir) };
+    }
 
     // The command that starts the qzn3t pedals (or mod-ui)
     let command = args.cmd;
@@ -599,9 +616,13 @@ fn inner_main() -> Result<(), Box<dyn Error>> {
     // the pedals up in Live mode.  Tapping EDIT opens the local editor
     // overlay; the old mod-ui command path stays available with --mod-ui.
     let editor_open_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let web_active_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let web_live_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut main_button = ModeToggle::new(lay.mode, command, CommandMode::LiveMode, health.clone());
     main_button.editor_flag = Some(editor_open_flag.clone());
     main_button.editor_enabled = !args.mod_ui;
+    main_button.web_flag = Some(web_active_flag.clone());
+    main_button.live_request = Some(web_live_flag.clone());
     if !main_button.run_command() {
         show_error_and_exit(
             Some(&mut canvas),
@@ -749,6 +770,22 @@ fn inner_main() -> Result<(), Box<dyn Error>> {
     }
     scene.add_overlay(vec![Box::new(editor_overlay)]);
 
+    // Full-screen Web-mode overlay (shown while WEB is the active mode; it
+    // presents mod-ui's pedalboards, the mod-host state and the browser URL).
+    // Added last so it sits above the editor and tuner while active.
+    let mut web_overlay = web_mode::WebOverlay::new(
+        RectF::new(0.0, 0.0, theme.width as f32, theme.height as f32),
+        mod_host_addr.clone(),
+        web_mode::pedalboards_dir(),
+    );
+    web_overlay.live_flag = Some(web_live_flag.clone());
+    web_overlay.web_flag = Some(web_active_flag.clone());
+    if args.web {
+        web_overlay.set_active(true);
+        web_active_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    scene.add_overlay(vec![Box::new(web_overlay)]);
+
     // Paint the background (top bar colour) then update the widgets so
     // their initial state is current before the first paint.
     canvas.clear(BAR_BG);
@@ -848,20 +885,27 @@ mod editor_flag_tests {
     use super::*;
     use simple::event::MouseEventType;
 
-    #[test]
-    fn tapping_edit_sets_the_editor_flag_and_keeps_live_running() {
+    fn toggle_with_editor(enabled: bool) -> (ModeToggle, Arc<std::sync::atomic::AtomicBool>) {
         let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let health = Arc::new(Mutex::new(DriverHealth::new()));
         let mut toggle = ModeToggle::new(
-            RectF::new(0.0, 0.0, 200.0, 80.0),
+            RectF::new(0.0, 0.0, 300.0, 80.0),
             "/bin/true".to_string(),
             CommandMode::LiveMode,
             health,
         );
         toggle.editor_flag = Some(flag.clone());
-        toggle.editor_enabled = true;
-        let down = PointerEvent { kind: MouseEventType::Down, x: 150.0, y: 40.0 };
-        let up = PointerEvent { kind: MouseEventType::Up, x: 150.0, y: 40.0 };
+        toggle.editor_enabled = enabled;
+        (toggle, flag)
+    }
+
+    #[test]
+    fn tapping_edit_sets_the_editor_flag_and_keeps_live_running() {
+        let (mut toggle, flag) = toggle_with_editor(true);
+        let theme = Theme::new(300, 80);
+        let x = toggle.part_rects(&theme).1.center_x();
+        let down = PointerEvent { kind: MouseEventType::Down, x, y: 40.0 };
+        let up = PointerEvent { kind: MouseEventType::Up, x, y: 40.0 };
         toggle.on_pointer(down);
         toggle.on_pointer(up);
         // The editor opens; the mode stays Live and no command was started
@@ -872,22 +916,33 @@ mod editor_flag_tests {
 
     #[test]
     fn tapping_edit_without_the_editor_runs_the_mod_ui_command() {
-        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let health = Arc::new(Mutex::new(DriverHealth::new()));
-        let mut toggle = ModeToggle::new(
-            RectF::new(0.0, 0.0, 200.0, 80.0),
-            "/bin/true".to_string(),
-            CommandMode::LiveMode,
-            health,
-        );
-        toggle.editor_flag = Some(flag.clone());
-        toggle.editor_enabled = false;
-        let down = PointerEvent { kind: MouseEventType::Down, x: 150.0, y: 40.0 };
-        let up = PointerEvent { kind: MouseEventType::Up, x: 150.0, y: 40.0 };
+        let (mut toggle, flag) = toggle_with_editor(false);
+        let theme = Theme::new(300, 80);
+        let x = toggle.part_rects(&theme).1.center_x();
+        let down = PointerEvent { kind: MouseEventType::Down, x, y: 40.0 };
+        let up = PointerEvent { kind: MouseEventType::Up, x, y: 40.0 };
         toggle.on_pointer(down);
         toggle.on_pointer(up);
         assert!(!flag.load(std::sync::atomic::Ordering::SeqCst));
         assert_eq!(toggle.mode(), CommandMode::EditMode);
+    }
+
+    #[test]
+    fn tapping_web_runs_the_command_with_web_argument_and_sets_the_web_flag() {
+        let (mut toggle, flag) = toggle_with_editor(true);
+        let web_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        toggle.web_flag = Some(web_flag.clone());
+        // WEB is the right third
+        let theme = Theme::new(300, 80);
+        let x = toggle.part_rects(&theme).2.center_x();
+        let down = PointerEvent { kind: MouseEventType::Down, x, y: 40.0 };
+        let up = PointerEvent { kind: MouseEventType::Up, x, y: 40.0 };
+        toggle.on_pointer(down);
+        toggle.on_pointer(up);
+        assert!(!flag.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(toggle.mode(), CommandMode::WebMode);
+        assert!(web_flag.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(toggle.busy());
     }
 }
 

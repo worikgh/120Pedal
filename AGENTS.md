@@ -37,8 +37,13 @@ file current when behaviour changes.)
   `$QZN3T_LV2_CATALOGUE`).  Cache: `~/.cache/120pedal/lv2-catalogue.json`
   (override `$QZN3T_CACHE_DIR`).
 - `gui/src/main.rs` — wiring: CLI args, `EditorOverlay`, `ModeToggle`
-  (`controls.rs`) EDIT half sets `editor_flag` when `!args.mod_ui` (audio is
-  not restarted); `--mod-ui` restores the old `qzn3t_mod_ui.sh` path.
+  (`controls.rs`) has three segments LIVE | EDIT | WEB.  EDIT sets
+  `editor_flag` when `!args.mod_ui` (audio is not restarted; overlay on the
+  running host); WEB runs the mode command with argument `web`
+  (`examples/mod-ui` → `modep-mod-ui`) and sets `web_flag`; the Web overlay
+  (`web_mode.rs`) shows mod-ui's data and its LIVE button sets
+  `live_request`/`live_flag` which the toggle turns into a `true` command.
+  `--mod-ui` restores the old `qzn3t_mod_ui.sh` path for EDIT.
   Main-screen card names/colours come from `switches.json` + `boards/`
   (`editor::names_from_boards`) when boards exist, else `.names`.
 - `pedal_state/src/boards.rs` — `Board`, `Plugin`, `Pipe`, `SwitchAssignment`,
@@ -48,6 +53,13 @@ file current when behaviour changes.)
   `write_generated_files` (Initialise, `pedal_<N>`, `.names`).
   `SLOT_STRIDE = 8`: switch N's chain instance numbers start at
   `(N-1)*8+1`.
+- `gui/src/web_mode.rs` — Web-mode overlay: polls `/proc` (mod-ui/mod-host
+  running), `/var/modep/pedalboards/*.pedalboard/<name>.ttl` (MOD board
+  `.ttl`: `<effect_N>` blocks with `lv2:prototype`, `pedal:instanceNumber`,
+  and `<effect_N/SYMBOL>` blocks with `ingen:value`; older ingen graph
+  `.ttl` too), and mod-host `pedalboard`/`preset` for the loaded board;
+  `--web` / `--mod-ui-pedalboards DIR` / `$MOD_UI_PEDALBOARDS_DIR` for
+  screenshots/tests.  `gui/qzn3t_mod_ui.sh` accepts `true|false|web`.
 - `lv2-sets/` — CLI: `check`, `emit`, `write`, `import <ttl> [--name N]
   [--slot S]`, `emit-pedal-cfg`, `ls`.
 - `qzn3t_mixer_8_1.pd` + `qzn3t_mixer_8_1_internal.pd` — mixer with inputs

@@ -81,30 +81,34 @@ impl DriverHealth {
     }
 }
 
-/// Live or Edit mode: in Live mode the pedal effects and the MIDI
-/// driver are active; in Edit mode `mod-ui` is offered for adjusting
-/// pedal parameters and the MIDI driver is stopped.
+/// The three modes of the top-bar toggle:
+///
+/// - **Live**: the pedal effects and the MIDI driver are active;
+/// - **Edit**: the local touch-screen LV2 editor overlay (`qzn3t-gui`) edits
+///   the *running* host — the audio keeps playing and the mode command is
+///   not run;
+/// - **Web**: the old `mod-ui` path (`examples/mod-ui`): `mod-host`/`pd` are
+///   stopped and `modep-mod-ui` is started; plugins are edited from a web
+///   browser and the Pi's screen shows the Web-mode overlay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandMode {
     EditMode,
     LiveMode,
+    WebMode,
 }
 
 impl CommandMode {
+    #[allow(dead_code)] // used by tests
     pub fn is_live(self) -> bool {
         matches!(self, CommandMode::LiveMode)
     }
-    /// Argument passed to the mode command: `true` = `qzn3t` (live)
+    /// Argument passed to the mode command: `true` = `qzn3t` (live),
+    /// `false` = `mod-ui` (old single-edit path), `web` = Web mode
     pub fn argument(self) -> &'static str {
         match self {
             CommandMode::EditMode => "false",
             CommandMode::LiveMode => "true",
-        }
-    }
-    pub fn toggled(self) -> Self {
-        match self {
-            CommandMode::EditMode => CommandMode::LiveMode,
-            CommandMode::LiveMode => CommandMode::EditMode,
+            CommandMode::WebMode => "web",
         }
     }
 }
@@ -120,27 +124,46 @@ pub enum ToggleFeedback {
     Idle,
 }
 
-/// The Live / Edit segmented toggle.
+/// One third of the mode toggle
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TogglePart {
+    Live,
+    Edit,
+    Web,
+}
+
+/// The Live / Edit / Web segmented toggle.
 ///
-/// The command takes one `bool` argument: `true` runs `qzn3t`,
-/// `false` runs `mod-ui`.  It runs on a worker thread so the UI does not
-/// stall while `mod-ui` starts or stops.
+/// The command takes one argument: `true` runs `qzn3t` (Live), `false` runs
+/// `mod-ui` (the old EDIT path) and `web` enters Web mode (`mod-ui` for
+/// browser editing, with the Web overlay on the Pi screen).  It runs on a
+/// worker thread so the UI does not stall while `mod-ui` starts or stops.
 pub struct ModeToggle {
     bounds: RectF,
     command: String,
     mode: CommandMode,
     pressed: bool,
+    /// Which third the finger went down on
+    pressed_part: Option<TogglePart>,
     mouse_in: bool,
     busy: bool,
     pending: Option<Receiver<bool>>,
     feedback: ToggleFeedback,
     pub health: Arc<std::sync::Mutex<DriverHealth>>,
-    /// Shared flag set to `true` when the EDIT half is tapped and the local
+    /// Shared flag set to `true` when the EDIT third is tapped and the local
     /// editor should open (the editor overlay polls and clears it)
     pub editor_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// When true, tapping EDIT only sets `editor_flag` — the audio keeps
     /// running and the mode command is not run
     pub editor_enabled: bool,
+    /// Shared flag set to `true` when Web mode is entered / left (the Web
+    /// overlay polls it to show/hide itself)
+    pub web_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Set by the Web overlay's LIVE button and polled by the mode toggle's
+    /// widget: switch back to Live (runs the mode command, stops mod-ui)
+    pub live_request: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// The mode before the last switch (for failure fallback)
+    previous: CommandMode,
 }
 
 impl ModeToggle {
@@ -206,6 +229,7 @@ impl ModeToggle {
             command,
             mode,
             pressed: false,
+            pressed_part: None,
             mouse_in: false,
             busy: false,
             pending: None,
@@ -213,6 +237,9 @@ impl ModeToggle {
             health,
             editor_flag: None,
             editor_enabled: false,
+            web_flag: None,
+            live_request: None,
+            previous: mode,
         }
     }
 
@@ -236,7 +263,9 @@ impl ModeToggle {
                         eprintln!("Error qzn3t_gui: Mode switch to {:?} failed", self.mode);
                         // Fall back to the previous mode so the label
                         // matches what is actually running
-                        self.mode = self.mode.toggled();
+                        let prev = self.previous;
+                        self.set_mode(prev);
+                        self.previous = self.mode;
                         self.feedback = ToggleFeedback::Failed;
                     }
                     changed = true;
@@ -252,8 +281,115 @@ impl ModeToggle {
         changed
     }
 
+    /// The Web overlay's LIVE button was tapped: switch back to Live (runs
+    /// the mode command, which stops mod-ui).  Returns true if a command
+    /// was started.
+    pub fn request_live(&mut self) -> bool {
+        if self.busy {
+            return false;
+        }
+        if self.mode == CommandMode::LiveMode {
+            // Already Live (e.g. the `--web` screenshot flag): just make
+            // sure the Web overlay is hidden
+            if let Some(flag) = &self.web_flag {
+                flag.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+            return false;
+        }
+        self.previous = self.mode;
+        eprintln!(
+            "DBG gui qzn3t_gui: Mode change (Web LIVE button): {:?} -> LiveMode",
+            self.mode
+        );
+        self.set_mode(CommandMode::LiveMode);
+        self.feedback = ToggleFeedback::Idle;
+        self.start_command();
+        true
+    }
+
+    /// Change the mode and publish it to the overlays
+    fn set_mode(&mut self, mode: CommandMode) {
+        self.mode = mode;
+        if let Some(flag) = &self.web_flag {
+            flag.store(mode == CommandMode::WebMode, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     pub fn command(&self) -> &str {
         &self.command
+    }
+
+    /// Which third of the toggle is under (x, y)
+    pub fn part_at(&self, x: f32, y: f32) -> Option<TogglePart> {
+        if !self.bounds.contains(x, y) {
+            return None;
+        }
+        let theme = Theme::new(self.bounds.w.round() as u16, self.bounds.h.round() as u16);
+        let rects = self.part_rects(&theme);
+        if rects.0.contains(x, y) {
+            Some(TogglePart::Live)
+        } else if rects.1.contains(x, y) {
+            Some(TogglePart::Edit)
+        } else if rects.2.contains(x, y) {
+            Some(TogglePart::Web)
+        } else {
+            None
+        }
+    }
+
+    /// The three clickable thirds: Live, Edit, Web
+    pub fn part_rects(&self, theme: &Theme) -> (RectF, RectF, RectF) {
+        let inner = self.bounds.inset(theme.px(4.0));
+        let gap = theme.px(3.0);
+        let w = (inner.w - 2.0 * gap) / 3.0;
+        let live = RectF::new(inner.x, inner.y, w, inner.h);
+        let edit = RectF::new(inner.x + w + gap, inner.y, w, inner.h);
+        let web = RectF::new(inner.x + 2.0 * (w + gap), inner.y, w, inner.h);
+        (live, edit, web)
+    }
+
+    /// Handle a tap on one third of the toggle
+    fn tap_part(&mut self, part: Option<TogglePart>) {
+        let Some(part) = part else { return };
+        let want = match part {
+            TogglePart::Live => CommandMode::LiveMode,
+            TogglePart::Edit => CommandMode::EditMode,
+            TogglePart::Web => CommandMode::WebMode,
+        };
+        // Tapping the selected third does nothing.  EDIT with the local
+        // editor enabled is an overlay on the running host (not a mode
+        // switch), so it may be reopened from any mode that is not Web.
+        let selected = match want {
+            CommandMode::LiveMode => self.mode == CommandMode::LiveMode,
+            // EDIT is an overlay (not a mode) when the local editor is
+            // enabled: tapping it reopens the overlay from Live or Web
+            CommandMode::EditMode => !self.editor_enabled && self.mode == CommandMode::EditMode,
+            CommandMode::WebMode => self.mode == CommandMode::WebMode,
+        };
+        if selected {
+            return;
+        }
+        if want == CommandMode::EditMode && self.editor_enabled {
+            // Open the local editor overlay on the running host; the audio
+            // and the Live mode stay as they are.
+            if let Some(flag) = &self.editor_flag {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            return;
+        }
+        // Switching Web <-> Live/E edit runs the mode command
+        let before = self.mode;
+        // Web is its own mode: the live flag/overlay follow the target mode
+        if before != want {
+            eprintln!(
+                "DBG gui qzn3t_gui: Mode change: {before:?} -> {want:?} (command arg {})",
+                want.argument()
+            );
+            self.previous = before;
+            self.set_mode(want);
+            self.feedback = ToggleFeedback::Idle;
+            self.start_command();
+        }
     }
 
     #[allow(dead_code)] // used by tests
@@ -277,29 +413,16 @@ impl Widget for ModeToggle {
     fn on_pointer(&mut self, event: PointerEvent) {
         self.mouse_in = self.bounds.contains(event.x, event.y);
         match event.kind {
-            MouseEventType::Down => self.pressed = true,
+            MouseEventType::Down => {
+                self.pressed = true;
+                self.pressed_part = self.part_at(event.x, event.y);
+            }
             MouseEventType::Up => {
+                let part = self.pressed_part;
+                self.pressed_part = None;
                 if self.mouse_in && self.pressed && !self.busy {
-                    if self.editor_enabled && self.mode.is_live() {
-                        // Tap on EDIT: open the local editor overlay on the
-                        // running host; the audio and the Live mode stay as
-                        // they are.
-                        if let Some(flag) = &self.editor_flag {
-                            flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                            self.pressed = false;
-                            return;
-                        }
-                        self.pressed = false;
-                        return;
-                    }
-                    let before = self.mode;
-                    self.mode = self.mode.toggled();
-                    eprintln!(
-                        "DBG gui qzn3t_gui: Mode change: {before:?} -> {:?}",
-                        self.mode
-                    );
-                    self.feedback = ToggleFeedback::Idle;
-                    self.start_command();
+                    self.pressed = false;
+                    self.tap_part(part);
                 }
                 self.pressed = false;
             }
@@ -307,7 +430,16 @@ impl Widget for ModeToggle {
         }
     }
     fn update(&mut self, canvas: &mut Canvas) -> bool {
-        let changed = self.poll_completion(canvas);
+        let mut changed = self.poll_completion(canvas);
+        // LIVE button on the Web overlay: the overlay sets `live_request`
+        // and hides itself; switch back to Live here
+        let req = self
+            .live_request
+            .as_ref()
+            .is_some_and(|r| r.swap(false, std::sync::atomic::Ordering::SeqCst));
+        if req && self.request_live() {
+            changed = true;
+        }
         changed || self.busy
     }
     fn paint(&mut self, canvas: &mut Canvas) {
@@ -342,42 +474,29 @@ impl Widget for ModeToggle {
             }
             return;
         }
-        let live = self.mode.is_live();
         let active = self.mouse_in && self.pressed;
         let driver_ok = self.health.lock().unwrap().running();
         let radius = theme.radius();
 
         canvas.fill_rounded(b, radius, RECESSED);
 
-        // Segmented halves: LIVE on the left, EDIT on the right; the
-        // selected half is filled with its accent.
-        let inner = b.inset(theme.px(4.0));
-        let (live_rect, edit_rect) = inner.split_left(inner.w / 2.0 - theme.px(2.0));
-        let edit_rect = RectF::new(
-            inner.center_x() + theme.px(2.0),
-            edit_rect.y,
-            edit_rect.w,
-            edit_rect.h,
-        );
+        // Segments: LIVE | EDIT | WEB, selected one filled with its accent.
+        let (live_rect, edit_rect, web_rect) = self.part_rects(&theme);
+        let seg_r = (radius - theme.px(4.0)).max(0.0);
+        let selected_bg = if active { BUTTON_PRESSED } else { WARN };
 
-        let live_selected = live && self.feedback != ToggleFeedback::Failed;
-        let edit_selected = !live;
-
-        // LIVE half
+        // ---- LIVE ----
+        let live_selected = self.mode == CommandMode::LiveMode;
         {
             let bg = if live_selected { WARN } else { RECESSED };
-            canvas.fill_rounded(live_rect, (radius - theme.px(4.0)).max(0.0), bg);
-            let fg = if live_selected {
-                TEXT_ON_ACCENT
-            } else {
-                TEXT_DIM
-            };
-            // LED on the left: driver running / stopped when LIVE is the
-            // active mode; a dim marker otherwise.
+            canvas.fill_rounded(live_rect, seg_r, bg);
+            let fg = if live_selected { TEXT_ON_ACCENT } else { TEXT_DIM };
+            // Driver health dot on the left when LIVE is the active mode; a
+            // dim marker otherwise.
             let dot = RectF::new(
-                live_rect.x + theme.px(4.0),
+                live_rect.x + theme.px(3.0),
                 live_rect.y,
-                live_rect.h * 0.62,
+                live_rect.h * 0.30,
                 live_rect.h,
             );
             let led = if !live_selected {
@@ -388,64 +507,66 @@ impl Widget for ModeToggle {
                 WARN
             };
             canvas.fill_circle(dot.center_x(), dot.center_y(), live_rect.h * 0.09, led);
-            // Fill the rest of the half with the label, sized to fit
             let label = RectF::new(
                 dot.right(),
                 live_rect.y,
-                live_rect.right() - dot.right() - theme.px(2.0),
+                live_rect.right() - dot.right() - theme.px(4.0),
                 live_rect.h,
             );
-            let size = (theme.font_body())
-                .min((label.w * 0.90) / 2.3)
-                .max(theme.px(11.0));
-            // Shape cue as well as colour: the selected half is
-            // outlined and its label carries a tick
+            // the health dot takes room on the left of the label
+            let size = label_fit(&theme, &label, "LIVE").min((label.w * 0.9) / 2.6);
             if live_selected {
-                let r = (radius - theme.px(4.0)).max(0.0);
-                canvas.stroke_rounded(live_rect.inset(2.0), (r - 2.0).max(0.0), TEXT_ON_ACCENT);
+                canvas.stroke_rounded(live_rect.inset(2.0), (seg_r - 2.0).max(0.0), TEXT_ON_ACCENT);
             }
-            canvas.text(
-                "LIVE",
-                label,
-                FONT_SANS_BOLD,
-                size,
-                fg,
-                Align::Center,
-                VAlign::Middle,
-            );
+            canvas.text("LIVE", label, FONT_SANS_BOLD, size, fg, Align::Center, VAlign::Middle);
         }
-        // EDIT half
+        // ---- EDIT (local editor overlay on the running host) ----
+        let edit_selected = self.mode == CommandMode::EditMode;
         {
             let bg = if edit_selected { INFO } else { RECESSED };
-            canvas.fill_rounded(edit_rect, (radius - theme.px(4.0)).max(0.0), bg);
-            let fg = if edit_selected {
-                TEXT_ON_ACCENT
-            } else {
-                TEXT_DIM
-            };
-            let size = (theme.font_body())
-                .min((edit_rect.w * 0.72) / 2.4)
-                .max(theme.px(11.0));
+            canvas.fill_rounded(edit_rect, seg_r, bg);
+            let fg = if edit_selected { TEXT_ON_ACCENT } else { TEXT_DIM };
+            let size = label_fit(&theme, &edit_rect, "EDIT");
             if edit_selected {
-                let r = (radius - theme.px(4.0)).max(0.0);
-                canvas.stroke_rounded(edit_rect.inset(2.0), (r - 2.0).max(0.0), TEXT_ON_ACCENT);
+                canvas.stroke_rounded(edit_rect.inset(2.0), (seg_r - 2.0).max(0.0), TEXT_ON_ACCENT);
             }
-            canvas.text(
-                "EDIT",
-                edit_rect,
-                FONT_SANS_BOLD,
-                size,
-                fg,
-                Align::Center,
-                VAlign::Middle,
-            );
+            canvas.text("EDIT", edit_rect, FONT_SANS_BOLD, size, fg, Align::Center, VAlign::Middle);
+        }
+        // ---- WEB (old mod-ui path; browser editing, overlay on screen) ----
+        let web_selected = self.mode == CommandMode::WebMode;
+        {
+            let bg = if web_selected { selected_bg } else { RECESSED };
+            canvas.fill_rounded(web_rect, seg_r, bg);
+            let fg = if web_selected { TEXT_ON_ACCENT } else { TEXT_DIM };
+            let size = label_fit(&theme, &web_rect, "WEB");
+            if web_selected {
+                canvas.stroke_rounded(web_rect.inset(2.0), (seg_r - 2.0).max(0.0), TEXT_ON_ACCENT);
+            }
+            canvas.text("WEB", web_rect, FONT_SANS_BOLD, size, fg, Align::Center, VAlign::Middle);
         }
 
-        // Press feedback: a light outline around the whole toggle
-        if active {
-            canvas.stroke_rounded(b, radius, WHITE);
+        // Press feedback: a light outline around the pressed third
+        if active
+            && let Some(part) = self.pressed_part
+        {
+            let r = match part {
+                TogglePart::Live => live_rect,
+                TogglePart::Edit => edit_rect,
+                TogglePart::Web => web_rect,
+            };
+            canvas.stroke_rounded(r, seg_r, WHITE);
         }
     }
+}
+
+/// Font size for a mode label that fits a third of the toggle
+fn label_fit(theme: &Theme, rect: &RectF, label: &str) -> f32 {
+    // DejaVu Sans Bold digits/letters average ~0.68 em wide in the
+    // condensed face; leave a little margin
+    let chars = label.chars().count().max(1) as f32;
+    (theme.font_body())
+        .min((rect.w * 0.92) / (chars * 0.68))
+        .max(theme.px(10.0))
 }
 
 /// Whether the mixer is muted
@@ -694,6 +815,55 @@ mod tests {
         assert_eq!(t.feedback(), ToggleFeedback::Idle);
         assert_eq!(std::fs::read_to_string(&out).unwrap().trim(), "false");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn web_live_button_requests_live_and_hides_the_web_overlay() {
+        let mut t = toggle("/bin/sleep");
+        let web_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        t.web_flag = Some(web_flag.clone());
+        let live_req = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        t.live_request = Some(live_req.clone());
+        t.mode = CommandMode::WebMode;
+        // The Web overlay sets the live request and hides itself
+        live_req.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(t.request_live());
+        assert_eq!(t.mode(), CommandMode::LiveMode);
+        assert!(!web_flag.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(t.busy());
+    }
+
+    #[test]
+    fn failed_web_switch_reverts_to_live() {
+        let mut t = toggle("/nonexistent/qzn3t-mode-command");
+        let web_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        t.web_flag = Some(web_flag.clone());
+        // Start in Web (as if the previous switch had put it there)
+        t.tap_part(Some(TogglePart::Web));
+        // wait for the failed `web` switch to fall back to Live first
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while t.busy() && Instant::now() < deadline {
+            t.poll_completion_without_canvas();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Force the mode to Web with the previous mode remembered
+        t.mode = CommandMode::WebMode;
+        t.previous = CommandMode::LiveMode;
+        web_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        t.web_flag = Some(web_flag.clone());
+        // Tap LIVE: the command fails and the mode reverts to Web
+        let theme = Theme::new(200, 80);
+        let x = t.part_rects(&theme).0.center_x();
+        t.on_pointer(ev(MouseEventType::Down, x, 40.0));
+        t.on_pointer(ev(MouseEventType::Up, x, 40.0));
+        assert_eq!(t.mode(), CommandMode::LiveMode);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while t.busy() && Instant::now() < deadline {
+            t.poll_completion_without_canvas();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(t.mode(), CommandMode::WebMode);
+        assert!(web_flag.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[test]
