@@ -163,6 +163,19 @@ file current when behaviour changes.)
   throttle, mtime signature of `switches.json`, `.names`, `boards/` and its
   `*.json`) so a board created/assigned/recoloured in the editor shows on
   the main screen after SAVE without restarting the GUI.
+- **Board volume**: a board's volume belongs to the *board*, not the switch
+  slot.  `Board::volume: Option<f32>` (0.0..=1.0) is stored in
+  `PEDALS/boards/<name>.json` and set by the main screen's fader:
+  `EffectStrip::write_touched_board_volumes` calls `pedal_state::set_board_volume`
+  when the finger lifts (it also syncs every card showing the same board and
+  keeps `.state` `choices` in step as the fallback).  At start-up and when
+  `boards/`/`switches.json` change, `effects::slot_boards()` maps slot →
+  (board, volume) and the fader moves to the board's volume
+  (`EffectChannel::set_value` → OSC `/v/N`); `resend_mixer_levels` prefers
+  board volumes too.  `EditorState::save` keeps the on-disk volume (the
+  editor has no volume UI, so its draft's `volume` may be stale) — do not let
+  a SAVE clobber the fader value.  Slots without a board (or a board with
+  `volume: null`) use `.state`'s `choices`.
 - Instance numbers: unchanged plugin at the same (slot, index) keeps its old
   instance number; a changed/new plugin takes its slot's historical number
   `(slot-1)*8+1+i` only if no old instance holds it, otherwise a fresh number
@@ -186,6 +199,18 @@ file current when behaviour changes.)
   being the **bottom** 64 px (`rest.split_bottom(64)` → `(rest, bottom)` —
   the destructuring order is easy to get wrong); `prompt_keys` lays out
   A-Z, 0-3 in 3 rows of 10 and 4-9 + space + backspace in the last row.
+  Cancel/OK of a prompt returns to the screen that opened it (`prompt_return`:
+  Boards / PickColour / Browse; Pedals otherwise).
+- Boards screen: `selected_board` is the highlighted board (not `state.focus`,
+  which is the open Controls plugin).  Tap a row's main area → selects that
+  board and puts it on the edit bus (first tap); tapping the selected row
+  again opens the Pedals screen.  Row buttons (same split as `paint_boards`:
+  right 285 px → AUDITION/STOP 95, RENAME 95, COLOUR 95): AUDITION/STOP
+  toggles the edit bus, RENAME opens the text prompt (pre-filled), COLOUR
+  opens the colour picker; New / Duplicate / Rename / Delete act on
+  `selected_board`.  `NEW` selects the new board and returns to Boards.
+  Never shadow the pointer `x/y` with the row position in `press_*`
+  (that broke every Boards tap: the row `y` was compared with the row top).
 - Known state / things to debug:
   - **Start-up now uses the generator** when `boards/` + `switches.json`
     exist: `examples/qzn3t` runs `lv2-sets write` then `cfgEffects

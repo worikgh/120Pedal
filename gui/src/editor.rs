@@ -108,6 +108,11 @@ pub struct EditorOverlay {
     pub browse_query: String,
     /// The Browse screen's board, remembered while a prompt is open
     browse_return: Option<String>,
+    /// The screen to return to when a prompt is cancelled / closed
+    prompt_return: Option<Screen>,
+    /// The board picked in the Boards list (highlighted and acted on by
+    /// Duplicate / Rename / Delete); `focus` is only for the Controls screen
+    selected_board: Option<String>,
     /// Controls scroll (pixels to drag the slider value by when finger moves)
     drag_start: Option<DragStart>,
 }
@@ -151,6 +156,8 @@ impl EditorOverlay {
             browse_chip: 0,
             browse_query: String::new(),
             browse_return: None,
+            prompt_return: None,
+            selected_board: None,
             drag_start: None,
         }
     }
@@ -161,6 +168,8 @@ impl EditorOverlay {
         self.screen = Screen::Pedals;
         self.scroll = 0.0;
         self.drag = None;
+        self.selected_board = None;
+        self.prompt_return = None;
         // Make sure the catalogue is being loaded
         self.state.catalogue.ensure_loaded(false);
     }
@@ -328,8 +337,14 @@ impl EditorOverlay {
                 self.state.focus = None;
                 self.scroll = 0.0;
             }
-            Screen::Prompt { .. } | Screen::PickBoard { .. } | Screen::PickColour { .. } => {
+            Screen::Prompt { .. } => {
+                self.screen = self.prompt_return.take().unwrap_or(Screen::Pedals);
+            }
+            Screen::PickBoard { .. } => {
                 self.screen = Screen::Pedals;
+            }
+            Screen::PickColour { .. } => {
+                self.screen = Screen::Boards;
             }
         }
     }
@@ -554,35 +569,37 @@ impl EditorOverlay {
             }
             return;
         }
-        // List rows
-        let mut y = list.y - self.scroll;
+        // List rows.  A tap selects the board (the highlighted row) and puts
+        // it on the edit bus so it can be heard right away; AUDITION / STOP
+        // toggles the bus, RENAME and COLOUR open their prompts, and tapping
+        // the selected row again opens its chain on the Pedals screen.
+        // NOTE: `y` is the in-rect coordinate; the row position is `y0`
+        // (never shadow the pointer coordinates!)
+        let mut y0 = list.y - self.scroll;
         let row_h = theme.px(ROW_H);
         let board_names: Vec<String> = self.state.boards.iter().map(|b| b.name.clone()).collect();
         for b_name in &board_names {
-            let row = RectF::new(list.x - theme.px(8.0), y - theme.px(2.0), list.w + theme.px(16.0), row_h - theme.px(6.0));
-            let _ = row;
-            let y_cursor = y;
-            y += row_h;
-            let cur = RectF::new(list.x, y_cursor, list.w, row_h - theme.px(8.0));
+            let cur = RectF::new(list.x, y0, list.w, row_h - theme.px(8.0));
+            y0 += row_h;
             if !cur.contains(x, y) {
                 continue;
             }
-            // Right: Duplicate / Rename / Delete quick buttons? Row tap opens
-            // the Pedals screen with the board on the bus; the `...` button
-            // opens actions.
-            self.select_board_in_list(b_name);
-            // Right-hand buttons: "Audition" and "Rename" drawn by paint
-            let (row_main, row_right) = cur.split_right(theme.px(200.0));
-            let (aud, ren) = row_right.split_left(theme.px(96.0));
+            // Row buttons, in the same order as paint_boards: Audition,
+            // Rename, Colour
+            let (row_main, row_right) = cur.split_right(theme.px(285.0));
+            let (aud, rest) = row_right.split_left(theme.px(95.0));
+            let (ren, col) = rest.split_left(theme.px(95.0));
             if aud.contains(x, y) {
                 if self.state.edit_bus.as_deref() == Some(b_name.as_str()) {
                     self.state.audition(None);
                 } else {
+                    self.select_board_in_list(b_name);
                     self.state.audition(Some(b_name));
                 }
                 return;
             }
             if ren.contains(x, y) {
+                self.select_board_in_list(b_name);
                 self.open_prompt(
                     "Rename board",
                     PromptAction::RenameBoard(b_name.clone()),
@@ -590,11 +607,29 @@ impl EditorOverlay {
                 );
                 return;
             }
-            if row_main.contains(x, y) {
-                // Open the board's first plugin controls (or the Pedals screen)
-                self.screen = Screen::Pedals;
+            if col.contains(x, y) {
+                self.select_board_in_list(b_name);
+                self.screen = Screen::PickColour { board: b_name.clone() };
                 return;
             }
+            if row_main.contains(x, y) {
+                // Only a board that was actually picked here counts as
+                // "selected" for the second tap; the default fallback (first
+                // board, or the focused board) still needs a first tap to
+                // select and audition it
+                let was_selected = self.selected_board.as_deref() == Some(b_name.as_str());
+                self.select_board_in_list(b_name);
+                if self.state.edit_bus.as_deref() != Some(b_name.as_str()) {
+                    self.state.audition(Some(b_name));
+                }
+                if was_selected {
+                    // Already selected: open its chain on the Pedals screen
+                    self.screen = Screen::Pedals;
+                    self.scroll = 0.0;
+                }
+                return;
+            }
+            return;
         }
     }
 
@@ -717,12 +752,15 @@ impl EditorOverlay {
         // Text prompt: on-screen keyboard of A-Z, 0-9, space, backspace plus
         // OK / Cancel; confirm: Yes / No.
         let (keys, ok_cancel) = prompt_keys(&self.prompt_panel(), theme);
+        // A prompt opened from a screen other than Pedals (Boards, PickColour,
+        // Browse) returns there on Cancel/OK instead of dropping to Pedals.
+        let return_screen = self.prompt_return.take().unwrap_or(Screen::Pedals);
         let (ok, cancel) = ok_cancel;
         if kind == PromptKind::Confirm {
             if ok.contains(x, y) {
                 self.confirm_prompt(action.clone());
             } else if cancel.contains(x, y) {
-                self.screen = Screen::Pedals;
+                self.screen = return_screen;
             }
             return;
         }
@@ -750,9 +788,11 @@ impl EditorOverlay {
             let text = self.prompt_text.trim().to_string();
             if !text.is_empty() {
                 self.confirm_prompt(action.clone());
+            } else {
+                self.screen = return_screen;
             }
         } else if cancel.contains(x, y) {
-            self.screen = Screen::Pedals;
+            self.screen = return_screen;
         }
     }
 
@@ -802,14 +842,24 @@ impl EditorOverlay {
                 let name = self.prompt_text.trim().to_string();
                 if !name.is_empty() {
                     let n = self.state.new_board(&name);
+                    // Select the new board in the list so Rename / Duplicate /
+                    // Delete act on it straight away
+                    self.select_board_in_list(&n);
                     self.state.toast(format!("{n} created (unassigned)"));
-                    self.screen = Screen::Pedals;
                 }
+                self.screen = Screen::Boards;
             }
             PromptAction::RenameBoard(old) => {
                 let new = self.prompt_text.trim().to_string();
-                if !new.is_empty() {
-                    self.state.rename_board(&old, &new);
+                if !new.is_empty() && new != old {
+                    if self.state.boards.iter().any(|b| b.name == new) {
+                        self.state.toast(format!("A board named {new} already exists"));
+                    } else {
+                        self.state.rename_board(&old, &new);
+                        // Keep the renamed board selected (rename_board updates
+                        // the focus, but this also works when it was not set)
+                        self.select_board_in_list(&new);
+                    }
                 }
                 self.screen = Screen::Boards;
             }
@@ -842,6 +892,14 @@ impl EditorOverlay {
         {
             self.browse_return = Some(board.clone());
         }
+        // Cancel returns to Boards / PickColour / Browse; a prompt opened
+        // from Pedals returns to Pedals
+        self.prompt_return = match &self.screen {
+            Screen::Boards | Screen::PickColour { .. } | Screen::Browse { .. } => {
+                Some(self.screen.clone())
+            }
+            _ => None,
+        };
         self.prompt_text = match &action {
             PromptAction::RenameBoard(old) => old.clone(),
             PromptAction::SearchPlugins => self.browse_query.clone(),
@@ -889,17 +947,31 @@ impl EditorOverlay {
         self.state.boards.first().map(|b| b.name.clone())
     }
 
-    /// The board selected in the Boards list (the one shown as focused)
+    /// The board selected in the Boards list: the one last picked there,
+    /// else the focused board, else the first board.  Selection lives in
+    /// `selected_board`, not in `state.focus` (that is the open Controls
+    /// plugin, which the Pedals screen reads via `focused_board`).
     fn selected_board_in_list(&self) -> Option<String> {
-        self.state
-            .focus
-            .as_deref()
-            .and_then(|f| f.rsplit_once('#').map(|(b, _)| b.to_string()))
+        if let Some(b) = &self.selected_board
+            && self.state.boards.iter().any(|x| &x.name == b)
+        {
+            return Some(b.clone());
+        }
+        self.focused_board()
+            .filter(|b| self.state.boards.iter().any(|x| &x.name == b))
             .or_else(|| self.state.boards.first().map(|b| b.name.clone()))
     }
 
     fn select_board_in_list(&mut self, name: &str) {
-        self.state.focus = Some(format!("{name}#0"));
+        self.selected_board = Some(name.to_string());
+        // Keep the open Controls plugin (`state.focus`, `board#index`) in
+        // step when its board is renamed; the index is unchanged
+        if let Some((board, idx)) = self.state.focused()
+            && board != name
+            && self.state.boards.iter().any(|b| b.name == board)
+        {
+            self.state.focus = Some(format!("{name}#{idx}"));
+        }
     }
 
     fn pick_list(&self, theme: &Theme) -> RectF {
@@ -1408,24 +1480,28 @@ impl EditorOverlay {
                 let initials: String = b.name.chars().filter(|c| c.is_alphanumeric()).take(2).collect::<String>().to_uppercase();
                 canvas.fill_rounded(tile, theme.px(6.0), accent);
                 canvas.text(&initials, tile, FONT_SANS_BOLD, theme.font_body(), crate::effects::contrast_text(accent), Align::Center, VAlign::Middle);
-                let text_area = RectF::new(tile.right() + theme.px(10.0), cur.y, cur.w - tile.w - theme.px(230.0), cur.h);
+                let text_area = RectF::new(tile.right() + theme.px(10.0), cur.y, cur.w - tile.w - theme.px(305.0), cur.h);
                 let name = RectF::new(text_area.x, cur.y + theme.px(6.0), text_area.w, theme.px(24.0));
                 canvas.text(&b.name, name, FONT_SANS_BOLD, theme.font_body(), TEXT, Align::Left, VAlign::Middle);
                 let switches = self.state.assignment.switches_of(&b.name);
+                let on_bus = self.state.edit_bus.as_deref() == Some(b.name.as_str());
                 let sub = if switches.is_empty() {
                     format!("Unassigned  •  {} plugin(s)", b.plugins.len())
                 } else {
                     let list: Vec<String> = switches.iter().map(|s| format!("switch {s}")).collect();
                     format!("Assigned to {}  •  {} plugin(s)", list.join(", "), b.plugins.len())
                 };
+                let sub = if on_bus { format!("LISTENING  •  {sub}") } else { sub };
                 let sub_r = RectF::new(text_area.x, cur.y + theme.px(28.0), text_area.w, theme.px(22.0));
-                canvas.text(&sub, sub_r, FONT_SANS, theme.font_small(), if switches.is_empty() { TEXT_DIM } else { GOOD }, Align::Left, VAlign::Middle);
-                let (row_main, row_right) = cur.split_right(theme.px(200.0));
+                let sub_colour = if on_bus { GOOD } else if switches.is_empty() { TEXT_DIM } else { GOOD };
+                canvas.text(&sub, sub_r, FONT_SANS, theme.font_small(), sub_colour, Align::Left, VAlign::Middle);
+                let (row_main, row_right) = cur.split_right(theme.px(285.0));
                 let _ = row_main;
-                let (aud, ren) = row_right.split_left(theme.px(96.0));
-                let on_bus = self.state.edit_bus.as_deref() == Some(b.name.as_str());
+                let (aud, rest) = row_right.split_left(theme.px(95.0));
+                let (ren, col) = rest.split_left(theme.px(95.0));
                 button(canvas, aud.inset_xy(theme.px(2.0), theme.px(8.0)), if on_bus { "STOP" } else { "AUDITION" }, on_bus, GOOD, &theme);
                 button(canvas, ren.inset_xy(theme.px(2.0), theme.px(8.0)), "RENAME", false, INFO, &theme);
+                button(canvas, col.inset_xy(theme.px(2.0), theme.px(8.0)), "COLOUR", false, INFO, &theme);
             }
             y += row_h;
         }
@@ -1812,6 +1888,7 @@ mod tests {
             colour: Some("#112233".into()),
             plugins: vec![Plugin { uri: "http://x".into(), params: Default::default() }],
             pipes: vec![],
+            volume: None,
         }];
         let names = names_from_boards(&a, &boards);
         assert_eq!(names[&1].name, "A");
@@ -1859,6 +1936,194 @@ mod tests {
         assert!(ov.is_visible());
         ov.open = false;
         assert!(!ov.is_visible());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Fake mod-host that accepts every command (so transactions commit)
+    fn fake_host() -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 512];
+                loop {
+                    let n = match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&chunk[..n]);
+                    while let Some(pos) = buf.iter().position(|b| *b == 0) {
+                        let msg = String::from_utf8_lossy(&buf[..pos]).to_string();
+                        buf.drain(..=pos);
+                        let reply = if msg.starts_with("add ") {
+                            format!("resp {}", msg.split_whitespace().last().unwrap())
+                        } else {
+                            "resp 0".to_string()
+                        };
+                        let _ = s.write_all(format!("{reply}\0").as_bytes());
+                    }
+                }
+            }
+        });
+        addr
+    }
+
+    fn boards_fixture(name: &str) -> (PathBuf, String) {
+        let dir = temp_dir(name);
+        let host = fake_host();
+        let boards = [
+            Board {
+                version: 1,
+                name: "Alpha".into(),
+                colour: Some("#e55353".into()),
+                plugins: vec![pedal_state::Plugin { uri: "http://x/a".into(), params: Default::default() }],
+                pipes: vec![],
+                volume: None,
+            },
+            Board {
+                version: 1,
+                name: "Beta".into(),
+                colour: None,
+                plugins: vec![pedal_state::Plugin { uri: "http://x/b".into(), params: Default::default() }],
+                pipes: vec![],
+                volume: None,
+            },
+        ];
+        for b in &boards {
+            pedal_state::save_board(b, &dir).unwrap();
+        }
+        let a = pedal_state::SwitchAssignment {
+            version: 1,
+            slots: vec![
+                pedal_state::SwitchSlot { slot: 1, board: Some("Alpha".into()) },
+                pedal_state::SwitchSlot { slot: 2, board: None },
+            ],
+        };
+        pedal_state::save_assignment(&a, &dir).unwrap();
+        (dir, host)
+    }
+
+    fn settle(ov: &mut EditorOverlay) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            ov.state.poll();
+            if !ov.state.busy() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "editor stuck busy");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        ov.state.poll();
+    }
+
+    fn tap(ov: &mut EditorOverlay, x: f32, y: f32) {
+        for kind in [MouseEventType::Down, MouseEventType::Up] {
+            ov.on_pointer(PointerEvent { kind, x, y });
+        }
+    }
+
+    /// Board row geometry on the Boards screen at 1280x640 (row index 0, 1)
+    fn boards_row_rects(ov: &mut EditorOverlay) -> Vec<(RectF, RectF)> {
+        let theme = Theme::new(1280, 640);
+        let (list, _) = ov.board_list(&theme);
+        let row_h = theme.px(ROW_H);
+        (0..ov.state.boards.len())
+            .map(|i| {
+                let cur = RectF::new(list.x, list.y + i as f32 * row_h, list.w, row_h - theme.px(8.0));
+                let (_, right) = cur.split_right(theme.px(285.0));
+                (cur, right)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn boards_screen_selects_auditions_renames_and_recolours() {
+        let (dir, host) = boards_fixture("boards-actions");
+        let state = EditorState::load(&dir, &host);
+        let mut ov = EditorOverlay::new(RectF::new(0.0, 0.0, 1280.0, 640.0), state);
+        ov.open();
+        ov.screen = Screen::Boards;
+        let rows = boards_row_rects(&mut ov);
+        let (alpha_row, alpha_right) = rows[0].clone();
+        let (beta_row, beta_right) = rows[1].clone();
+
+        // Tap the Alpha row: it becomes selected and is put on the edit bus
+        tap(&mut ov, alpha_row.x + 40.0, alpha_row.center_y());
+        settle(&mut ov);
+        assert_eq!(ov.selected_board_in_list().as_deref(), Some("Alpha"));
+        assert_eq!(ov.state.edit_bus.as_deref(), Some("Alpha"));
+        assert_eq!(ov.screen, Screen::Boards, "first tap selects, stays on Boards");
+
+        // AUDITION button on Beta: selects Beta and puts it on the bus
+        let (aud, _) = beta_right.split_left(95.0);
+        tap(&mut ov, aud.center_x(), aud.center_y());
+        settle(&mut ov);
+        assert_eq!(ov.selected_board_in_list().as_deref(), Some("Beta"));
+        assert_eq!(ov.state.edit_bus.as_deref(), Some("Beta"));
+        // Tapping Beta's AUDITION again stops it
+        tap(&mut ov, aud.center_x(), aud.center_y());
+        settle(&mut ov);
+        assert_eq!(ov.state.edit_bus, None);
+
+        // RENAME button on Beta opens the prompt pre-filled with the name
+        let (_, rest) = beta_right.split_left(95.0);
+        let (ren, col) = rest.split_left(95.0);
+        tap(&mut ov, ren.center_x(), ren.center_y());
+        assert!(matches!(&ov.screen, Screen::Prompt { action: PromptAction::RenameBoard(old), kind: PromptKind::Text, .. } if old == "Beta"), "{:?}", ov.screen);
+        assert_eq!(ov.prompt_text, "Beta");
+        // Type "X" and OK: Beta becomes "BetaX" and we are back on Boards
+        let theme = Theme::new(1280, 640);
+        let (keys, (ok, _cancel)) = prompt_keys(&ov.prompt_panel(), &theme);
+        let (_, x_key) = keys.iter().find(|(c, _)| *c == 'X').unwrap();
+        tap(&mut ov, x_key.center_x(), x_key.center_y());
+        tap(&mut ov, ok.center_x(), ok.center_y());
+        settle(&mut ov);
+        assert_eq!(ov.screen, Screen::Boards);
+        assert!(ov.state.boards.iter().any(|b| b.name == "BetaX"), "{:?}", ov.state.boards.iter().map(|b| &b.name).collect::<Vec<_>>());
+        assert_eq!(ov.selected_board_in_list().as_deref(), Some("BetaX"));
+
+        // COLOUR button opens the colour picker and picking returns to Boards
+        let rows = boards_row_rects(&mut ov);
+        let (_, beta_right) = rows[1].clone();
+        let (_, rest) = beta_right.split_left(95.0);
+        let (_, col) = rest.split_left(95.0);
+        tap(&mut ov, col.center_x(), col.center_y());
+        assert!(matches!(&ov.screen, Screen::PickColour { board } if board == "BetaX"), "{:?}", ov.screen);
+        let (cells, _) = ov.colour_cells(&theme);
+        let (colour, cell) = cells.first().unwrap().clone();
+        tap(&mut ov, cell.center_x(), cell.center_y());
+        settle(&mut ov);
+        assert_eq!(ov.screen, Screen::Boards);
+        assert_eq!(ov.state.board("BetaX").and_then(|b| b.colour.clone()), Some(colour));
+
+        // Tapping the already-selected row again opens the Pedals screen
+        let (beta_row, _) = boards_row_rects(&mut ov)[1].clone();
+        tap(&mut ov, beta_row.x + 40.0, beta_row.center_y());
+        assert_eq!(ov.screen, Screen::Pedals);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prompt_cancel_returns_to_the_opening_screen() {
+        let (dir, host) = boards_fixture("boards-cancel");
+        let state = EditorState::load(&dir, &host);
+        let mut ov = EditorOverlay::new(RectF::new(0.0, 0.0, 1280.0, 640.0), state);
+        ov.open();
+        ov.screen = Screen::Boards;
+        ov.open_prompt("Rename board", PromptAction::RenameBoard("Alpha".into()), PromptKind::Text);
+        let theme = Theme::new(1280, 640);
+        let (_keys, (_ok, cancel)) = prompt_keys(&ov.prompt_panel(), &theme);
+        tap(&mut ov, cancel.center_x(), cancel.center_y());
+        assert_eq!(ov.screen, Screen::Boards);
+        // The colour picker's BACK also returns to Boards
+        ov.screen = Screen::PickColour { board: "Alpha".into() };
+        let (_, back, ..) = ov.top_bar(&theme);
+        tap(&mut ov, back.center_x(), back.center_y());
+        assert_eq!(ov.screen, Screen::Boards);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

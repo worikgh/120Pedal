@@ -332,6 +332,12 @@ than there are pedals, fewer volume controls appear; add the missing `[slot, 0.5
 to get them back.  A fresh template with the four standard slots is in
 `examples/PedalState.json`.
 
+When a switch slot holds a board (`PEDALS/switches.json` + `PEDALS/boards/`), the
+volume shown and sent for that slot is the board's own `volume` field from
+`PEDALS/boards/<name>.json` (when set); moving a fader writes it to the board and
+keeps the matching `choices` entry in step as the fallback.  `.state` alone still
+drives volumes when there are no boards (`--mod-ui`).
+
 ### Effect names and colours (`PEDALS/.names`, optional)
 
 To show real names instead of "Effect 1", "Effect 2", ... on the cards — and
@@ -432,7 +438,12 @@ warning and uses the defaults (`master` 1.0, tuner on).
   button is outlined when muted (`MUTED`).
 - **Effect cards** — header with slot number, name (from `PEDALS/.names`), and an
   `ACTIVE` badge on the slot the foot controller last selected.  Drag the fader to
-  set the volume; the percentage and bar above it update live.
+  set the volume; the percentage and bar above it update live.  When the slot
+  holds a board (`PEDALS/switches.json` + `PEDALS/boards/`), the volume belongs
+  to the **board**, not the switch: lifting the finger stores it as `"volume"`
+  in `PEDALS/boards/<name>.json`, so the board plays at that volume on every
+  switch that holds it (and after a restart).  `.state`'s `choices` stay the
+  fallback for slots without a board (the `--mod-ui` path).
 - **Headless snapshots** — `qzn3t-gui -c <cmd> -x 1280 -y 640 --pedals-dir <dir>
   --screenshot out.bmp` (with `SDL_VIDEODRIVER=dummy SDL_RENDER_DRIVER=software`)
   writes one frame; `--click x,y`, `--tuner-open`, `--tuner-demo A,4,12` script
