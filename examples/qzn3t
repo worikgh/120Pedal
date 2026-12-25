@@ -80,6 +80,9 @@ else
     ./cfgEffects ${JACK_CFG} || { echo "Error examples/qzn3t: cfgEffects failed"; exit 1; }
 fi
 
-./examples/sinco_pedal || { echo "Error examples/qzn3t: sinco_pedal failed"; exit 1; }
+# The MIDI pedal may not be attached at boot: keep mod-host/mixer/effects
+# running and let the MIDI driver be brought up later (Settings ->
+# RESTART MIDI DRIVER) once the pedal is plugged in.
+./examples/sinco_pedal || echo "Warning examples/qzn3t: MIDI driver not started (is the MIDI pedal attached?)"
 
 echo DBG qzn3t: End

@@ -410,7 +410,11 @@ and `sudo usermod -aG video <user>`.  If no backlight device exists the row show
 
 The overlay also has a **RESTART MIDI DRIVER** button, which runs
 `examples/sinco_pedal` to restart the `read_midi | translate_midi | jack_midi`
-pipeline.  A missing or malformed `.settings` file is not fatal: the GUI logs a
+pipeline.  It works regardless of the GUI's working directory (the script
+changes to the repository root so `jack_midi` finds `PEDALS/pedal_<N>`),
+shows **Failed** if the pipeline does not come up (e.g. the MIDI pedal is not
+attached), and can be used after plugging the pedal in when 120Pedal was
+started without it.  A missing or malformed `.settings` file is not fatal: the GUI logs a
 warning and uses the defaults (`master` 1.0, tuner on).
 
 ## Using the GUI

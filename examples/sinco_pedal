@@ -47,10 +47,14 @@ READ="${MIDI_DRIVER_PATH}"/read_midi
 TRANS="${MIDI_DRIVER_PATH}"/translate_midi
 JACK="${MIDI_DRIVER_PATH}"/jack_midi
 
-if pgrep -x "read_midi" >/dev/null; then
-    echo -n "DBG examples/sinco_pedal: Kill read_midi"
-    pkill -x "read_midi" && echo "DBG examples/sinco_pedal: Stopped read_midi" || echo "Error examples/sinco_pedal: Failed to stop read_midi"
-fi
+for p in "read_midi" "translate_midi" "jack_midi"; do
+    if pgrep -x "$p" >/dev/null; then
+	echo -n "DBG examples/sinco_pedal: Kill $p"
+	pkill -x "$p" && echo "DBG examples/sinco_pedal: Stopped $p" || echo "Error examples/sinco_pedal: Failed to stop $p"
+    fi
+done
+# Give the old pipeline a moment to release the MIDI port before re-opening it
+sleep 0.3
 
 for cmd in "$READ" "$TRANS" "$JACK"; do
     if ! [ -x "${cmd}" ]; then
@@ -58,8 +62,30 @@ for cmd in "$READ" "$TRANS" "$JACK"; do
 	exit 1
     fi
 done
+# jack_midi looks for `PEDALS/pedal_<N>` relative to its working directory.
+# This script can be run from anywhere (the GUI's restart button runs it in
+# `gui/`, `examples/qzn3t` from the repo root), so cd to the repo root first:
+# otherwise jack_midi fails with "Invalid name for PEDAL file: pedal_1" and
+# the pipeline dies (the pedal stops responding to the foot switches).
+cd "${PARENTDIR}" || { echo "Error examples/sinco_pedal: Failed to cd to ${PARENTDIR}" >&2; exit 1; }
 # Run the pipeline
 echo "DBG examples/sinco_pedal: jack_midi config: ${JACK_CFG}"
 ($READ SINCO | $TRANS "${TRANS_CFG}" | $JACK "${JACK_CFG}")&
 
-echo "DBG examples/sinco_pedal: sinco_pedal pipeline started"
+# Wait briefly for the pipeline to come up (jack_midi registers its JACK
+# client); a missing MIDI pedal makes read_midi exit at once and takes the
+# rest of the pipeline down with it.
+ok=0
+for _ in $(seq 1 20); do
+    if pgrep -x "jack_midi" >/dev/null && pgrep -x "translate_midi" >/dev/null && pgrep -x "read_midi" >/dev/null; then
+        ok=1
+        break
+    fi
+    sleep 0.1
+done
+if [ "$ok" = 1 ]; then
+    echo "DBG examples/sinco_pedal: sinco_pedal pipeline started"
+else
+    echo "Error examples/sinco_pedal: pipeline failed to start (is the MIDI pedal attached?)" >&2
+    exit 1
+fi

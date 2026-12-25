@@ -122,6 +122,17 @@ file current when behaviour changes.)
   jack_midi — `jack_midi` reads `PEDALS/pedal.cfg` when present).  The
   systemd `modep-mod-host` service (port 5555, `-n`) must not be running at
   the same time.
+- `examples/sinco_pedal` `cd`s to the repo root before launching the
+  pipeline because `jack_midi` resolves `PEDALS/pedal_<N>` relative to its
+  CWD (the restart button runs the script with the GUI's CWD `gui/`; the
+  start-up path has the same CWD).  Without the `cd` `jack_midi` dies with
+  `Invalid name for PEDAL file: pedal_1`, `translate_midi` panics on the
+  broken pipe, and only `read_midi` is left — the pedal does not respond
+  after RESTART MIDI DRIVER.  The script kills all three stale pipeline
+  processes, then exits 1 if the pipeline is not up (so Settings shows
+  Failed when the pedal is still unplugged); `examples/qzn3t` only warns
+  when the driver cannot start at boot (pedal absent), leaving mod-host and
+  the mixer running so the driver can be started later from Settings.
 - Rebuild first: `cd gui && cargo build --release` (also rebuilds the
   `lv2-catalogue` helper).  Debug stack: `cd gui && cargo build` then
   `gui/target/debug/qzn3t-gui`.
