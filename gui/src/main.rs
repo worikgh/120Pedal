@@ -708,11 +708,17 @@ fn inner_main() -> Result<(), Box<dyn Error>> {
     let status_led = StatusLed::new(led_bounds, health.clone());
 
     // Effect cards: one per channel, in slot order.  The card's index
-    // is the slot number from the state (they need not be 1..n).
+    // is the slot number from the state (they need not be 1..n).  A board's
+    // own volume (`boards/<name>.json`) wins over the `.state` fallback.
+    let slot_boards = effects::slot_boards(&pedals_path);
     let mut cards = Vec::new();
     for (i, (slot, volume)) in pedal_state.choices.iter().enumerate() {
         let slot = *slot;
-        let channel = std::rc::Rc::new(EffectChannel::new(osc.clone(), *volume, slot));
+        let volume = slot_boards
+            .get(&slot)
+            .and_then(|(_, v)| *v)
+            .unwrap_or(*volume);
+        let channel = std::rc::Rc::new(EffectChannel::new(osc.clone(), volume, slot));
         let card = EffectCard::new(
             lay.cards[i],
             &theme,
@@ -892,6 +898,9 @@ fn inner_main() -> Result<(), Box<dyn Error>> {
         // Keep the edit-bus (audition) level at the selected switch's fader
         // volume
         {
+            // `.state`'s choices are kept in step with the boards' volumes by
+            // `EffectStrip` (the fader values), so this is the selected
+            // switch's board volume too.
             let st = pedal_state::read_state(&pedals_path)
                 .ok()
                 .flatten()
@@ -931,8 +940,13 @@ fn resend_mixer_levels(
         .ok()
         .flatten()
         .unwrap_or_else(|| fallback.clone());
+    let slot_boards = effects::slot_boards(pedals_path);
     for (slot, volume) in &state.choices {
-        send_f32_osc(osc, &format!("/v/{slot}"), *volume);
+        let volume = slot_boards
+            .get(slot)
+            .and_then(|(_, v)| *v)
+            .unwrap_or(*volume);
+        send_f32_osc(osc, &format!("/v/{slot}"), volume);
     }
     let master = settings_state
         .lock()

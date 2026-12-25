@@ -155,6 +155,15 @@ impl EffectChannel {
         self.send_osc(value, true);
     }
 
+    /// Set the value from outside the user (a board's stored volume, or
+    /// another fader showing the same board): send it to the mixer, but do
+    /// not count it as a user change to be written back
+    pub fn sync_value(&self, value: f32) {
+        let value = value.clamp(0.0, 1.0);
+        *self.value.borrow_mut() = value;
+        self.send_osc(value, true);
+    }
+
     pub fn value(&self) -> f32 {
         *self.value.borrow()
     }
@@ -582,6 +591,12 @@ pub struct EffectStrip {
     names_sig: Option<NamesSig>,
     /// Throttle for the name-signature check
     last_names_check: Option<Instant>,
+    /// The board assigned to each slot, with its stored volume (last read
+    /// from `switches.json` + `boards/`; empty when there are no boards)
+    slot_boards: std::collections::HashMap<u8, (String, Option<f32>)>,
+    /// Slots whose fader moved since the last release (their boards' volume
+    /// is written to the board JSON when the finger lifts)
+    touched_slots: Vec<u8>,
 }
 
 /// Modification-time signature of the files that give the cards their names
@@ -614,6 +629,30 @@ fn names_signature(pedals_dir: &Path) -> NamesSig {
     sig
 }
 
+/// The board assigned to each switch slot, with its stored volume.
+///
+/// A board's volume lives in the board's JSON (`boards/<name>.json`), not in
+/// `.state`: it belongs to the pedalboard, so a switch that holds the board
+/// plays it at the board's volume (see `pedal_state::Board::volume`).
+/// Returns an empty map when there are no boards/assignment (the old mod-ui
+/// path, where `.state`'s `choices` are the only volumes).
+pub fn slot_boards(pedals_dir: &Path) -> std::collections::HashMap<u8, (String, Option<f32>)> {
+    let mut out = std::collections::HashMap::new();
+    let Ok(boards) = pedal_state::load_boards(pedals_dir) else {
+        return out;
+    };
+    let Ok(assignment) = pedal_state::load_assignment(pedals_dir) else {
+        return out;
+    };
+    for s in &assignment.slots {
+        let Some(name) = s.board.as_deref() else { continue };
+        if let Some(b) = boards.iter().find(|b| b.name == name) {
+            out.insert(s.slot, (name.to_string(), b.volume));
+        }
+    }
+    out
+}
+
 /// The slot names/colours for the main screen: from `switches.json` +
 /// `boards/` when boards are assigned, else the `.names` file
 pub fn slot_names_from_disk(pedals_dir: &Path) -> Option<SlotNames> {
@@ -638,6 +677,15 @@ impl EffectStrip {
         let (state_tx, state_rx) = channel();
         let _jh = monitor_pedal_state(state_tx, pedal_state.clone(), pedals_dir.clone());
         let names_sig = Some(names_signature(&pedals_dir));
+        let slot_boards = slot_boards(&pedals_dir);
+        // Start each fader at its board's stored volume (when it has one)
+        for c in &cards {
+            if let Some((_, Some(volume))) = slot_boards.get(&c.channel.idx)
+                && (c.channel.value() - *volume).abs() > 1e-8
+            {
+                c.channel.sync_value(*volume);
+            }
+        }
         Self {
             bounds,
             pedal_state,
@@ -649,6 +697,8 @@ impl EffectStrip {
             input_dirty: false,
             names_sig,
             last_names_check: None,
+            slot_boards,
+            touched_slots: Vec::new(),
         }
     }
 
@@ -679,7 +729,63 @@ impl EffectStrip {
                 changed = true;
             }
         }
+        // A board's volume belongs to the board: when a slot's board (or its
+        // stored volume) changed on disk, move the fader to that volume and
+        // send it to the mixer.  A fader being dragged is left alone.
+        self.slot_boards = slot_boards(&self.pedals_dir);
+        for c in self.cards.iter() {
+            if c.dragging {
+                continue;
+            }
+            let slot = c.channel.idx;
+            if let Some((_, Some(volume))) = self.slot_boards.get(&slot)
+                && (c.channel.value() - *volume).abs() > 1e-8
+            {
+                c.channel.sync_value(*volume);
+                changed = true;
+            }
+        }
         changed
+    }
+
+    /// Write the volumes the user set with the faders into the boards assigned
+    /// to those slots (`boards/<name>.json`), and keep every fader showing the
+    /// same board in step.  Called on release (no card is dragging).
+    fn write_touched_board_volumes(&mut self) {
+        if self.touched_slots.is_empty() {
+            return;
+        }
+        let touched = std::mem::take(&mut self.touched_slots);
+        for slot in touched {
+            let Some((board, _)) = self.slot_boards.get(&slot).cloned() else {
+                continue;
+            };
+            let Some(card) = self.cards.iter().find(|c| c.channel.idx == slot) else {
+                continue;
+            };
+            let volume = card.channel.value();
+            match pedal_state::set_board_volume(&board, volume, &self.pedals_dir) {
+                Ok(Some(v)) => {
+                    // Update the cached volume and any other fader showing
+                    // the same board (several switches may share a board)
+                    for (_, entry) in self.slot_boards.iter_mut().filter(|(_, (b, _))| *b == board) {
+                        entry.1 = Some(v);
+                    }
+                    for c in self.cards.iter() {
+                        if c.channel.idx == slot {
+                            continue;
+                        }
+                        if self.slot_boards.get(&c.channel.idx).is_some_and(|(b, _)| *b == board)
+                            && (c.channel.value() - v).abs() > 1e-8
+                        {
+                            c.channel.sync_value(v);
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => eprintln!("Error gui: Cannot write volume for board {board}: {e}"),
+            }
+        }
     }
 
     #[cfg(test)]
@@ -735,9 +841,17 @@ impl EffectStrip {
             if c.channel.take_dirty() {
                 dirty = true;
                 self.state_dirty = true;
+                if !self.touched_slots.contains(&idx) {
+                    self.touched_slots.push(idx);
+                }
             }
         }
         let dragging = self.cards.iter().any(|c| c.dragging);
+        if !dragging {
+            // The finger lifted: remember the slider values in the boards
+            // (a board's volume travels with the board)
+            self.write_touched_board_volumes();
+        }
         if (volume_dirty || self.state_dirty) && !dragging {
             self.state_dirty = false;
             dirty = true;
@@ -939,6 +1053,129 @@ mod tests {
     }
 
     #[test]
+    fn fader_stores_the_volume_in_the_board_not_the_slot() {
+        use pedal_state::{Board, Plugin, SwitchAssignment, SwitchSlot};
+        let dir = std::env::temp_dir().join(format!("qzn3t-board-volume-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("boards")).unwrap();
+        std::fs::write(dir.join("pedal.cfg"), "j LV2 1 pedal_1\nj LV2 2 pedal_2\nj LV2 3 pedal_3\n").unwrap();
+        // Board "A" (volume 0.3) on switches 1 and 3, board "B" on switch 2
+        // (no volume stored yet)
+        let mut a = Board::new("A");
+        a.plugins = vec![Plugin { uri: "http://x/a".into(), params: Default::default() }];
+        a.volume = Some(0.3);
+        let b = Board::new("B");
+        pedal_state::save_board(&a, &dir).unwrap();
+        pedal_state::save_board(&b, &dir).unwrap();
+        pedal_state::save_assignment(
+            &SwitchAssignment {
+                version: 1,
+                slots: vec![
+                    SwitchSlot { slot: 1, board: Some("A".into()) },
+                    SwitchSlot { slot: 2, board: Some("B".into()) },
+                    SwitchSlot { slot: 3, board: Some("A".into()) },
+                ],
+            },
+            &dir,
+        )
+        .unwrap();
+        // `.state` still holds the slot volumes from before (stale)
+        let state = PedalState {
+            selected: Some(1),
+            choices: vec![(1, 0.9), (2, 0.5), (3, 0.9)],
+        };
+        write_state(&state, &dir).unwrap();
+        let (osc, rx, _port) = temp_osc();
+        let theme = Theme::new(1280, 640);
+        let l = crate::layout(1280, 640, 3);
+        let mut cards = Vec::new();
+        for (i, (slot, volume)) in state.choices.iter().enumerate() {
+            let ch = Rc::new(EffectChannel::new(osc.clone(), *volume, *slot));
+            cards.push(EffectCard::new(l.cards[i], &theme, format!("Effect {slot}"), None, ch));
+        }
+        let mut strip = EffectStrip::new(l.body, state.clone(), cards, dir.clone());
+        // Both switches holding board A move to its volume; switch 2's board
+        // has no volume so its fader keeps the `.state` fallback
+        strip.poll_for_test();
+        assert!((strip.cards()[0].channel.value() - 0.3).abs() < 1e-6);
+        assert!((strip.cards()[1].channel.value() - 0.5).abs() < 1e-6);
+        assert!((strip.cards()[2].channel.value() - 0.3).abs() < 1e-6);
+
+        // Drag switch 2's fader (board B) to the top and release
+        let f = strip.cards()[1].fader_rect();
+        let ev = |kind, x: f32, y: f32| PointerEvent { kind, x, y };
+        strip.on_pointer(ev(MouseEventType::Down, f.center_x(), f.y + 1.0));
+        strip.poll_for_test();
+        // While dragging, the board file is not touched
+        assert_eq!(
+            pedal_state::load_boards(&dir).unwrap().iter().find(|x| x.name == "B").unwrap().volume,
+            None
+        );
+        strip.on_pointer(ev(MouseEventType::Up, f.center_x(), f.y + 1.0));
+        strip.poll_for_test();
+        // The board remembers the fader value; the other board is untouched
+        let boards = pedal_state::load_boards(&dir).unwrap();
+        let vb = boards.iter().find(|x| x.name == "B").unwrap().volume.unwrap();
+        assert!((vb - 1.0).abs() < 0.02, "{vb}");
+        let va = boards.iter().find(|x| x.name == "A").unwrap().volume.unwrap();
+        assert!((va - 0.3).abs() < 1e-6, "{va}");
+        // `.state` is kept in step as the fallback
+        let st = read_state(&dir).unwrap().unwrap();
+        assert!((st.choices[1].1 - vb).abs() < 1e-6, "{:?}", st.choices);
+
+        // Drag switch 1's fader (board A, shared with switch 3) to the
+        // bottom: A stores the new volume and switch 3's fader follows
+        let f1 = strip.cards()[0].fader_rect();
+        strip.on_pointer(ev(MouseEventType::Down, f1.center_x(), f1.bottom() - 1.0));
+        strip.on_pointer(ev(MouseEventType::Up, f1.center_x(), f1.bottom() - 1.0));
+        strip.poll_for_test();
+        let va2 = pedal_state::load_boards(&dir).unwrap().iter().find(|x| x.name == "A").unwrap().volume.unwrap();
+        assert!(va2 < 0.02, "{va2}");
+        assert!((strip.cards()[2].channel.value() - va2).abs() < 1e-6);
+        // B's volume is unchanged
+        let vb2 = pedal_state::load_boards(&dir).unwrap().iter().find(|x| x.name == "B").unwrap().volume.unwrap();
+        assert!((vb2 - vb).abs() < 1e-6);
+
+        // Reassign switch 2 to board "A": the fader moves to A's volume
+        // and the change reaches the mixer; B keeps its own volume
+        pedal_state::save_assignment(
+            &SwitchAssignment {
+                version: 1,
+                slots: vec![
+                    SwitchSlot { slot: 1, board: Some("A".into()) },
+                    SwitchSlot { slot: 2, board: Some("A".into()) },
+                    SwitchSlot { slot: 3, board: Some("A".into()) },
+                ],
+            },
+            &dir,
+        )
+        .unwrap();
+        // Drain the OSC messages sent so far, then reassign
+        let mut buf = [0u8; 256];
+        while rx.recv_from(&mut buf).is_ok() {}
+        strip.last_names_check = None;
+        strip.poll_for_test();
+        assert!((strip.cards()[1].channel.value() - va2).abs() < 1e-6);
+        // The mixer got the new volume on switch 2's channel (`/v/2`)
+        let mut last = None;
+        while let Ok((n, _)) = rx.recv_from(&mut buf) {
+            if let Ok((_, rosc::OscPacket::Message(m))) = rosc::decoder::decode_udp(&buf[..n]) {
+                last = Some((m.addr, m.args));
+            }
+        }
+        match last {
+            Some((addr, args)) => {
+                assert_eq!(addr, "/v/2");
+                assert_eq!(args, vec![rosc::OscType::Float(va2)]);
+            }
+            other => panic!("expected an OSC /v/2 for switch 2, got {other:?}"),
+        }
+        let boards = pedal_state::load_boards(&dir).unwrap();
+        assert!((boards.iter().find(|x| x.name == "B").unwrap().volume.unwrap() - vb).abs() < 0.02);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn strip_refreshes_card_names_when_the_editor_saves() {
         use pedal_state::{Board, Plugin, SwitchAssignment, SwitchSlot};
         let dir = std::env::temp_dir().join(format!("qzn3t-names-refresh-{}", std::process::id()));
@@ -963,6 +1200,7 @@ mod tests {
             colour: Some("#e55353".into()),
             plugins: vec![Plugin { uri: "http://x/a".into(), params: Default::default() }],
             pipes: vec![],
+            volume: None,
         };
         pedal_state::save_board(&board, &dir).unwrap();
         pedal_state::save_assignment(

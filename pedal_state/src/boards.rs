@@ -8,6 +8,7 @@
 //!   "version": 1,
 //!   "name": "Fuzz + Delay",
 //!   "colour": "#e55353",
+//!   "volume": 0.7,
 //!   "plugins": [
 //!     {"uri": "http://...", "params": {"DRIVE": 0.6, "BYPASS": 1.0}}
 //!   ],
@@ -68,6 +69,12 @@ pub struct Board {
     pub plugins: Vec<Plugin>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pipes: Vec<Pipe>,
+    /// Volume of the board on the mixer, 0.0..=1.0.  It belongs to the
+    /// board (not to the switch/effect slot): the main screen's fader writes
+    /// it here, and a switch using this board gets this volume.  `None` =
+    /// no volume stored yet (fall back to `.state`'s `choices`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<f32>,
 }
 
 impl Board {
@@ -78,7 +85,13 @@ impl Board {
             colour: None,
             plugins: Vec::new(),
             pipes: Vec::new(),
+            volume: None,
         }
+    }
+
+    /// The board's volume clamped to 0.0..=1.0 (the mixer takes that range)
+    pub fn volume_or(&self, default: f32) -> f32 {
+        self.volume.unwrap_or(default).clamp(0.0, 1.0)
     }
 }
 
@@ -204,6 +217,13 @@ pub fn validate_board(board: &Board) -> Vec<String> {
     {
         problems.push(format!(
             "colour must be #rrggbb or #rrggbbaa (got {colour:?})"
+        ));
+    }
+    if let Some(volume) = board.volume
+        && (!volume.is_finite() || !(0.0..=1.0).contains(&volume))
+    {
+        problems.push(format!(
+            "volume must be between 0.0 and 1.0 (got {volume})"
         ));
     }
     if board.plugins.len() > 512 {
@@ -725,6 +745,7 @@ pub fn import_ttl(text: &str, fallback_name: &str) -> ImportedBoard {
             colour: None,
             plugins,
             pipes,
+            volume: None,
         },
         warnings,
     }
@@ -760,6 +781,19 @@ pub fn save_board(board: &Board, pedal_dir: &Path) -> Result<PathBuf, StateError
         .map_err(|e| StateError::Io(path.clone(), e.to_string()))?;
     write_atomic(&path, json.as_bytes()).map_err(|e| StateError::Io(path.clone(), e.to_string()))?;
     Ok(path)
+}
+
+/// Store the mixer volume (clamped to 0.0..=1.0) in the board called `name`.
+/// Returns `Ok(None)` when no board has that name (nothing is written).
+pub fn set_board_volume(name: &str, volume: f32, pedal_dir: &Path) -> Result<Option<f32>, StateError> {
+    let mut boards = load_boards(pedal_dir)?;
+    let Some(board) = boards.iter_mut().find(|b| b.name == name) else {
+        return Ok(None);
+    };
+    let volume = volume.clamp(0.0, 1.0);
+    board.volume = Some(volume);
+    save_board(board, pedal_dir)?;
+    Ok(Some(volume))
 }
 
 /// Remove the board file for `name` (searching by the `name` field inside the
@@ -1262,6 +1296,7 @@ mod tests {
             colour: colour.map(str::to_string),
             plugins,
             pipes: Vec::new(),
+            volume: None,
         }
     }
 
@@ -1305,6 +1340,48 @@ mod tests {
         // Boards do not need plugins to be valid (a board being built)
         let empty = board("Empty", None, vec![]);
         assert!(validate_board(&empty).is_empty());
+        // Volume, when stored, must be in 0.0..=1.0
+        let mut vol = board("Vol", None, vec![]);
+        vol.volume = Some(0.75);
+        assert!(validate_board(&vol).is_empty());
+        vol.volume = Some(1.5);
+        assert!(validate_board(&vol).iter().any(|m| m.contains("volume")), "{:?}", validate_board(&vol));
+        vol.volume = Some(f32::NAN);
+        assert!(validate_board(&vol).iter().any(|m| m.contains("volume")));
+    }
+
+    #[test]
+    fn board_volume_is_stored_in_the_board_file() {
+        let dir = temp_dir("volume");
+        let b = board("Drive", Some("#e55353"), vec![plugin("http://x/a", &[])]);
+        save_board(&b, &dir).unwrap();
+        // No volume stored yet: the field is omitted from the file and
+        // loading gives None
+        let text = std::fs::read_to_string(dir.join("boards/Drive.json")).unwrap();
+        assert!(!text.contains("volume"), "{text}");
+        assert_eq!(load_boards(&dir).unwrap()[0].volume, None);
+        // The front end stores the fader value in the board
+        assert_eq!(set_board_volume("Drive", 0.7, &dir).unwrap(), Some(0.7));
+        let loaded = load_boards(&dir).unwrap();
+        assert_eq!(loaded[0].volume, Some(0.7));
+        let text = std::fs::read_to_string(dir.join("boards/Drive.json")).unwrap();
+        assert!(text.contains("\"volume\": 0.7"), "{text}");
+        // Clamped to the mixer range
+        assert_eq!(set_board_volume("Drive", 2.0, &dir).unwrap(), Some(1.0));
+        assert_eq!(load_boards(&dir).unwrap()[0].volume, Some(1.0));
+        // Unknown board: nothing written
+        assert_eq!(set_board_volume("Nope", 0.3, &dir).unwrap(), None);
+        // A file without the field (older boards) still loads
+        std::fs::write(
+            dir.join("boards/Old.json"),
+            r#"{"version":1,"name":"Old","plugins":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            load_boards(&dir).unwrap().iter().find(|b| b.name == "Old").unwrap().volume,
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1634,6 +1711,7 @@ mod tests {
             colour: None,
             plugins: vec![Plugin { uri: "http://x/a".into(), params: Default::default() }],
             pipes: vec![],
+            volume: None,
         };
         save_board(&b, &dir).unwrap();
         // Stale content from a previous assignment is replaced by an empty file

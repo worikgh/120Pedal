@@ -25,8 +25,11 @@ The generated files (`Initialise`, `pedal_<N>`, `.names`) are derived from
 those and can be regenerated with `lv2-sets write`:
 
 - `boards/<name>.json` — one pedalboard: `name`, optional `colour`,
-  `plugins` (LV2 URI + control parameters) and optional `pipes`.  Any number
-  of boards can exist; a board is not tied to a switch.
+  optional `volume` (0.0..=1.0, the fader value the front end stored for
+  this board — it belongs to the board, so any switch holding the board
+  plays it at that volume), `plugins` (LV2 URI + control parameters) and
+  optional `pipes`.  Any number of boards can exist; a board is not tied to
+  a switch.
 - `switches.json` — one entry per foot-switch slot the pedal has
   (`{"slot": 1, "board": "Overdrive"}` or `"board": null` for an empty
   switch).  The number of switches is the number of `j LV2 N ...` / `j MONO N

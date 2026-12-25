@@ -448,6 +448,16 @@ impl EditorState {
 
     /// Save the draft to disk and regenerate the runtime files
     pub fn save(&mut self) -> Result<(), String> {
+        // A board's volume belongs to the board and is set by the main
+        // screen's fader (which writes it straight to the board file); the
+        // editor does not edit volumes, so keep whatever the file holds now
+        // instead of overwriting it with the (possibly stale) draft value.
+        let on_disk = pedal_state::load_boards(&self.pedals_dir).unwrap_or_default();
+        for b in &mut self.boards {
+            if let Some(disk) = on_disk.iter().find(|d| d.name == b.name) {
+                b.volume = disk.volume;
+            }
+        }
         for b in &self.boards {
             pedal_state::save_board(b, &self.pedals_dir).map_err(|e| e.to_string())?;
         }
@@ -920,6 +930,7 @@ mod tests {
                 })
                 .collect(),
             pipes: vec![],
+            volume: None,
         }
     }
 
@@ -1030,6 +1041,27 @@ mod tests {
         let log = host.log.lock().unwrap().clone();
         assert!(log.contains(&"remove 2".to_string()), "{log:?}");
         assert_eq!(ed.boards[0].plugins.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_keeps_the_board_volume_set_by_the_front_end() {
+        let dir = temp_pedals("board-volume-save");
+        let host = fake_host(None);
+        let mut ed = setup(&dir, &host.addr, &[simple_board("Base", &["http://x/a"])], &[(1, "Base")]);
+        ed.set_selected_slot(Some(1));
+        wait_idle(&mut ed);
+        // The main screen's fader stores its value in the board file while
+        // the editor is open with its draft (loaded before the change)
+        pedal_state::set_board_volume("Base", 0.72, &dir).unwrap();
+        // An editor edit + SAVE must not clobber the board's volume
+        ed.add_plugin("Base", "http://x/b");
+        wait_idle(&mut ed);
+        ed.save().unwrap();
+        let boards = pedal_state::load_boards(&dir).unwrap();
+        assert_eq!(boards[0].plugins.len(), 2);
+        assert_eq!(boards[0].volume, Some(0.72));
+        assert_eq!(ed.boards[0].volume, Some(0.72));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
