@@ -77,6 +77,24 @@ file current when behaviour changes.)
   number was sent) and `/v/N` did nothing.  The main fader gain is value²
   (0.5 → 0.25); audition used to be unity, hence 4× too loud.  `examples/qzn3t` starts it with `-inchannels 9` *before*
   `cfgEffects` so the bus channel exists.
+  **Master/mute path (`/M/<value>`):** after `route v M`, the `M` outlet
+  yields a 2-element list (`<value> <value>`); `list trim` does NOT
+  collapse it (both elements are floats), so the bare `[float]` that was
+  there failed with `float: no method for '0'` and `/M/0` (mute) did
+  nothing.  The chain is now `list trim -> list split 1 -> list trim ->
+  float -> s $0-Master` (split takes the second element, the value).
+  Keep the `list split 1` on the `M` branch.
+- **"Clean" sound that ignores fader 0 / mute**: if a dry guitar is still
+  heard when every software path is silent, it is the audio interface's
+  **hardware Direct Monitor** (Scarlett Solo 4th Gen: the Direct Monitor
+  button / a Focusrite Control 2 setting), not the software.  Verified on the
+  Pi: at fader 0 `qzn3t_mixer:output_1` and `mod-monitor:out_1` are silent
+  (recorded via `jack_rec` on those ports: all zeros) while `effect_9:out` /
+  `effect_11:out` are hot; the JACK graph has no other path to
+  `system:playback_1`.  To silence it, turn Direct Monitor off on the
+  interface (or via Focusrite Control 2); the kernel `snd_usb_audio` driver
+  here does not expose Direct Monitor as an ALSA control
+  (`amixer -c Gen` only shows `MSD Mode`).
 - `plans/local-lv2-editor-plan.md` — the design record (D1–D7, phases,
   manual test checklist).  Status line says implemented; Pi pass pending.
 - `PEDALS/` is git-ignored (runtime).  On this Pi it holds `boards/` (starter:
