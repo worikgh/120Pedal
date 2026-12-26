@@ -84,6 +84,21 @@ file current when behaviour changes.)
   nothing.  The chain is now `list trim -> list split 1 -> list trim ->
   float -> s $0-Master` (split takes the second element, the value).
   Keep the `list split 1` on the `M` branch.
+  **Gain staging (make-up +6 dB):** `value^2` alone made the pedal quiet
+  (a 100% fader = unity, 50% = -12 dB).  Each channel's `*~` output now
+  passes through a `*~ 2` make-up (objects 111..119; 100% = +6 dB = double
+  the old maximum, 50% = 0.5), so the pedal is about twice as loud.  The
+  master stays `value^2` (1.0 = unity): the Settings master only trims down
+  (0.5 = -12 dB, 0 = mute).
+  **VU meter tap:** the summed signal (pre-master, post make-up) and the
+  final output (post master) go to `env~ 512` + `snapshot~ 33` banged by a
+  33 ms `metro`, packed and sent as OSC `/meter <final_db> <signal_db>`
+  (env~ dB, 100 = full scale RMS) to UDP `127.0.0.1:5201`
+  (`netsend -u -b`, `connect` on load; the message `meter <host> <port>`
+  re-targets it).  The GUI (`gui/src/meter.rs`) listens on 5201 and draws
+  the colour-coded VU bar (green/yellow/orange/red with level) in the space
+  below the RESTART button, in the same top layer above overlays; it goes
+  red with `PEAK` when final or signal reaches full scale (peak hold 1.5 s).
 - **"Clean" sound that ignores fader 0 / mute**: if a dry guitar is still
   heard when every software path is silent, it is the audio interface's
   **hardware Direct Monitor** (Scarlett Solo 4th Gen: the Direct Monitor
@@ -123,6 +138,20 @@ file current when behaviour changes.)
   overlay's `update` drops any half-open password keyboard.  Button states:
   `RESTART` → `RESTARTING` while the worker runs → `FAILED` for `FAILED_SHOW`
   (5 s) if the command fails.  Distinct from Settings' RESTART MIDI DRIVER
+  (below).
+- The **VU meter** (`gui/src/meter.rs`, `VuMeter`/`meter_bounds`) sits in the
+  space directly below the RESTART button, in the same pass-through layer
+  above every overlay.  It binds UDP 5201 (or `--meter-port` /
+  `$QZN3T_METER_PORT`) and reads the mixer's `/meter` packets; the bar fill
+  and colour follow the final level (green < -18 dBFS, yellow, orange,
+  red at -3 dBFS), a white cap is the decaying peak, a blue tick is the
+  pre-master signal level, and the whole area flashes red `PEAK` (1.5 s
+  hold) when final or signal reaches full scale.  `--screenshot
+  --meter-demo final_db,signal_db` shows a sample (env~ dB, 100 = full
+  scale) and binds an ephemeral port.  Headless check: `--meter-demo 93,96`
+  (orange), `--meter-demo 101,105` (red PEAK).
+- Settings master volume stays `value^2` with 1.0 = unity: it only trims
+  down (the +6 dB channel make-up lives in the mixer, not the master).
   (which only runs `examples/sinco_pedal`).
 
 ## Settings overlay (`gui/src/settings.rs`)

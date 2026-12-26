@@ -371,7 +371,7 @@ The settings overlay (the gear button in the top bar) stores its options in
 {"master":0.8,"tuner_enabled":true,"brightness":60,"hotspot":false,"hotspot_password":"120pedal"}
 ```
 
-- `master` — master volume `0.0`..`1.0`, sent to the mixer as OSC `/M/<value>`.
+- `master` — master volume `0.0`..`1.0`, sent to the mixer as OSC `/M/<value>`.  The master is a trim (gain = value², `1.0` = unity), so it can only make the pedal quieter: the channel volumes already include a +6 dB make-up (a 100% fader is now twice the old maximum).  A VU meter in the top-right corner (under the RESTART button) shows the final output level and flashes red when peaking.
 - `tuner_enabled` — `true`/`false`; when `false` the tuner shows `TUNER OFF` and
   its audio detector is stopped.
 - `brightness` — optional screen brightness as a percentage `1`..`100`.  It is

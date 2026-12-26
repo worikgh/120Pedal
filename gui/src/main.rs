@@ -26,6 +26,7 @@ mod editor;
 mod effects;
 mod input;
 mod lv2;
+mod meter;
 mod rect;
 mod restart;
 mod send_osc;
@@ -292,6 +293,18 @@ struct CmdArgs {
         help = "mod-host protocol address (default: $MOD_HOST_ADDR or localhost:5555)"
     )]
     pub mod_host: Option<String>,
+
+    #[arg(
+        long,
+        help = "UDP port for the mixer's /meter packets (default: $QZN3T_METER_PORT or 5201)"
+    )]
+    pub meter_port: Option<u16>,
+
+    #[arg(
+        long,
+        help = "With --screenshot: show sample VU levels \"final_db,signal_db\" (env~ dB, 100 = full scale)"
+    )]
+    pub meter_demo: Option<String>,
 }
 
 /// Parse "x,y" into a pointer point
@@ -706,6 +719,20 @@ fn inner_main() -> Result<(), Box<dyn Error>> {
         }
     });
 
+    // VU meter under the RESTART button: listens for the mixer's OSC
+    // `/meter <final_db> <signal_db>` packets (UDP 127.0.0.1:5201, or
+    // `$QZN3T_METER_PORT`; an ephemeral port with --screenshot unless one is
+    // given).  It lives in the same always-on-top pass-through layer as the
+    // RESTART button, so it stays visible on every screen.
+    let meter_state = Arc::new(Mutex::new(meter::MeterState::new()));
+    let meter_port = args
+        .meter_port
+        .or_else(|| env::var("QZN3T_METER_PORT").ok().and_then(|p| p.parse().ok()))
+        .unwrap_or_else(|| if args.screenshot.is_some() { 0 } else { meter::METER_PORT });
+    let (_meter_listener, _meter_bound) =
+        meter::spawn_listener(meter_state.clone(), meter_port);
+    let vu_meter = meter::VuMeter::new(meter::meter_bounds(&theme), meter_state.clone());
+
     // Tuner state is shared between the compact read-out and the
     // full-screen overlay
     let tuner_state = Arc::new(Mutex::new(TunerState::new_controlled(tuner_control)));
@@ -826,10 +853,10 @@ fn inner_main() -> Result<(), Box<dyn Error>> {
     }
     scene.add_overlay(vec![Box::new(web_overlay)]);
 
-    // The RESTART button is always visible: a pass-through layer above every
-    // overlay, so it paints on top of all screens but only claims taps on
-    // the button itself.
-    scene.add_pass_through_layer(vec![Box::new(restart_button)]);
+    // The RESTART button and the VU meter are always visible: a pass-through
+    // layer above every overlay, so they paint on top of all screens but
+    // only the button claims taps (the meter takes none).
+    scene.add_pass_through_layer(vec![Box::new(vu_meter), Box::new(restart_button)]);
 
     // Paint the background (top bar colour) then update the widgets so
     // their initial state is current before the first paint.
@@ -856,6 +883,25 @@ fn inner_main() -> Result<(), Box<dyn Error>> {
         if args.settings_open {
             settings_state.lock().unwrap().set_open(true);
         }
+        let meter_demo_sample = match args.meter_demo.as_deref() {
+            // "<final_db>,<signal_db>" env~ dB (100 = full scale)
+            Some(demo) => {
+                let parts: Vec<&str> = demo.split(',').collect();
+                if parts.len() != 2 {
+                    return Err(format!(
+                        "expected final_db,signal_db in --meter-demo, got {demo:?}"
+                    )
+                    .into());
+                }
+                let final_db: f32 = parts[0].trim().parse()?;
+                let signal_db: f32 = parts[1].trim().parse()?;
+                Some(meter::MeterSample {
+                    final_db,
+                    signal_db,
+                })
+            }
+            None => None,
+        };
         for click in &args.click {
             let (x, y) = parse_point(click)?;
             scene.tap(x, y);
@@ -865,6 +911,11 @@ fn inner_main() -> Result<(), Box<dyn Error>> {
         // (EDIT, or SWITCH FAILED).
         std::thread::sleep(Duration::from_millis(300));
         for _ in 0..50 {
+            // The meter data goes stale after 500 ms; refresh the demo
+            // sample while the settle loop runs so the snapshot shows it
+            if let Some(sample) = meter_demo_sample {
+                meter_state.lock().unwrap().push(sample);
+            }
             scene.update(&mut canvas);
             std::thread::sleep(Duration::from_millis(60));
         }
