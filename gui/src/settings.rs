@@ -22,7 +22,10 @@ use simple::event::MouseEventType;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, channel};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// How often the settings overlay re-reads the network interface addresses
+const NET_ADDRESS_REFRESH: Duration = Duration::from_secs(2);
 
 /// File holding GUI settings (JSON), next to `.state`
 pub const SETTINGS_FILE: &str = ".settings";
@@ -298,6 +301,10 @@ pub struct SettingsState {
     pub hotspot_ok: Option<bool>,
     /// Last hotspot error text (shown in the overlay)
     pub hotspot_error: Option<String>,
+    /// IPv4 addresses of the network interfaces (`(interface, address)`),
+    /// refreshed while the overlay is open
+    pub net_addresses: Vec<(String, String)>,
+    net_addresses_at: Option<Instant>,
 }
 
 /// On/off control for the tuner detector, shared with the tuner
@@ -357,6 +364,21 @@ impl SettingsState {
             hotspot_busy: false,
             hotspot_ok: None,
             hotspot_error: None,
+            net_addresses: Vec::new(),
+            net_addresses_at: None,
+        }
+    }
+
+    /// Re-read the interface IP addresses when they are stale (every
+    /// `NET_ADDRESS_REFRESH` while the settings overlay is open)
+    fn refresh_net_addresses(&mut self, now: Instant) {
+        let due = self
+            .net_addresses_at
+            .map(|at| now.duration_since(at) >= NET_ADDRESS_REFRESH)
+            .unwrap_or(true);
+        if due {
+            self.net_addresses = network_addresses();
+            self.net_addresses_at = Some(now);
         }
     }
 
@@ -495,6 +517,10 @@ impl SettingsState {
 
     pub fn set_open(&mut self, open: bool) {
         self.open = open;
+        if open {
+            // Show the current addresses immediately on open
+            self.refresh_net_addresses(Instant::now());
+        }
     }
     pub fn is_open(&self) -> bool {
         self.open
@@ -552,6 +578,9 @@ impl SettingsState {
     /// the state changed
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
+        if self.open {
+            self.refresh_net_addresses(Instant::now());
+        }
         if let Some(rx) = self.hotspot_pending.take() {
             match rx.try_recv() {
                 Ok(ok) => {
@@ -603,6 +632,63 @@ impl SettingsState {
         }
         changed
     }
+}
+
+/// IPv4 addresses of the network interfaces as `(interface, address)`,
+/// loopback excluded, interfaces without an address skipped, sorted by name.
+/// Runs `ip -4 -o addr show` (no extra crates needed).
+pub fn network_addresses() -> Vec<(String, String)> {
+    let output = match std::process::Command::new("ip")
+        .args(["-4", "-o", "addr", "show"])
+        .output()
+    {
+        Ok(o) if o.status.success() => o,
+        Ok(_) => return Vec::new(),
+        Err(_) => return Vec::new(),
+    };
+    parse_ip_addr(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Parse `ip -4 -o addr show` output lines like
+/// `2: eth0    inet 192.168.1.116/24 brd ... scope ... eth0\ ...`
+pub fn parse_ip_addr(text: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for line in text.lines() {
+        // "<index>: <iface>    inet <addr>/<prefix> ..."
+        let Some((idx_part, rest)) = line.split_once(':') else {
+            continue;
+        };
+        if idx_part.trim().parse::<u32>().is_err() {
+            continue;
+        }
+        let mut fields = rest.split_whitespace();
+        let Some(iface) = fields.next() else {
+            continue;
+        };
+        // `eth0@if12` in containers: keep the interface name proper
+        let iface = iface.split('@').next().unwrap_or(iface);
+        if iface == "lo" {
+            continue;
+        }
+        let Some(kind) = fields.next() else {
+            continue;
+        };
+        if kind != "inet" {
+            continue;
+        }
+        let Some(cidr) = fields.next() else {
+            continue;
+        };
+        let addr = cidr.split('/').next().unwrap_or("").to_string();
+        if addr.is_empty() {
+            continue;
+        }
+        if !out.iter().any(|(n, _)| n == iface) {
+            out.push((iface.to_string(), addr));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
 }
 
 /// Start or stop the `120Pedal` hotspot with `nmcli` (runs on a worker
@@ -798,6 +884,9 @@ struct Controls {
     hotspot_toggle: RectF,
     hotspot_status: RectF,
     hotspot_password: RectF,
+    /// "Network" label and the area listing interface IP addresses
+    network_label: RectF,
+    network_list: RectF,
     restart_label: RectF,
     restart_btn: RectF,
     close_btn: RectF,
@@ -985,6 +1074,11 @@ impl SettingsOverlay {
             hotspot_row.h * 0.46,
         );
 
+        // Network interface IP addresses (two lines high when needed)
+        let rest = next_row(rest);
+        let (network_row, rest) = rest.split_top(row_h);
+        let (network_label, network_list) = network_row.split_left(theme.px(170.0));
+
         // Restart MIDI driver
         let rest = next_row(rest);
         let (restart_row, _) = rest.split_top(row_h);
@@ -1022,6 +1116,8 @@ impl SettingsOverlay {
             hotspot_toggle,
             hotspot_status,
             hotspot_password,
+            network_label,
+            network_list,
             restart_label,
             restart_btn,
             close_btn,
@@ -1513,6 +1609,82 @@ impl Widget for SettingsOverlay {
             }
         }
 
+        // Network interface IP addresses
+        canvas.text(
+            "Network",
+            c.network_label,
+            FONT_SANS_BOLD,
+            theme.font_body(),
+            TEXT,
+            Align::Left,
+            VAlign::Middle,
+        );
+        {
+            let rect = c.network_list;
+            if st.net_addresses.is_empty() {
+                canvas.text(
+                    "no IPv4 address",
+                    rect,
+                    FONT_SANS,
+                    theme.font_small(),
+                    TEXT_DIM,
+                    Align::Left,
+                    VAlign::Middle,
+                );
+            } else {
+                // One line per interface, e.g. "eth0  192.168.1.116"; only
+                // as many lines as fit in the row are shown
+                let line_h = theme.px(16.0);
+                let max_lines = ((rect.h / line_h).floor() as usize).max(1);
+                let n = st.net_addresses.len();
+                let shown = if max_lines < 2 {
+                    n.min(max_lines)
+                } else if n > max_lines {
+                    max_lines - 1
+                } else {
+                    n
+                };
+                let name_w = theme.px(96.0);
+                let start_y = rect.y + (rect.h - shown.max(1) as f32 * line_h) / 2.0;
+                for (i, (iface, addr)) in st.net_addresses.iter().take(shown).enumerate() {
+                    let y = start_y + i as f32 * line_h;
+                    let name_rect = RectF::new(rect.x, y, name_w, line_h);
+                    let addr_rect = RectF::new(rect.x + name_w, y, rect.w - name_w, line_h);
+                    canvas.text(
+                        iface,
+                        name_rect,
+                        FONT_SANS,
+                        theme.font_small(),
+                        TEXT_DIM,
+                        Align::Left,
+                        VAlign::Middle,
+                    );
+                    canvas.text(
+                        addr,
+                        addr_rect,
+                        FONT_SANS_BOLD,
+                        theme.font_small(),
+                        TEXT,
+                        Align::Left,
+                        VAlign::Middle,
+                    );
+                }
+                if n > shown {
+                    let extra = n - shown;
+                    let y = start_y + shown as f32 * line_h;
+                    canvas.text(
+                        &format!("+{extra} more"),
+                        RectF::new(rect.x, y, rect.w, line_h),
+                        FONT_SANS,
+                        theme.font_small(),
+                        TEXT_DIM,
+                        Align::Left,
+                        VAlign::Middle,
+                    );
+                }
+            }
+        }
+
         // Restart MIDI driver
         canvas.text(
             "MIDI driver",
@@ -1884,6 +2056,23 @@ mod tests {
         });
         assert!(!state.lock().unwrap().settings.tuner_enabled);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_ip_addr_output() {
+        let text = "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n\
+                    2: eth0    inet 192.168.1.116/24 brd 192.168.1.255 scope global dynamic noprefixroute eth0\\       valid_lft 544sec preferred_lft 544sec\n\
+                    3: wlan0@if5    inet 10.42.0.1/24 brd 10.42.0.255 scope global wlan0\\       valid_lft forever preferred_lft forever\n\
+                    4: wlan1    inet6 fe80::1/64 scope link\n";
+        let addrs = parse_ip_addr(text);
+        assert_eq!(
+            addrs,
+            vec![
+                ("eth0".to_string(), "192.168.1.116".to_string()),
+                ("wlan0".to_string(), "10.42.0.1".to_string()),
+            ]
+        );
+        assert!(parse_ip_addr("").is_empty());
     }
 
     #[test]
