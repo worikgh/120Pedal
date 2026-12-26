@@ -104,6 +104,27 @@ file current when behaviour changes.)
   `cfgEffects` outputs.  `cfgEffects` skips `boards/` and `switches.json` when
   cleaning.
 
+## Header RESTART button (`gui/src/restart.rs`)
+
+- Always-visible **RESTART** button at the right end of the top bar
+  (`Layout.restart`, `restart::restart_bounds`).  It is its own
+  *pass-through* layer above every overlay (`Scene::add_pass_through_layer`
+  in `main.rs`, added last): it paints on top of Live, Editor, Web, Tuner,
+  Settings and prompts, but a press only goes to it when it lands inside the
+  button; presses elsewhere fall through to the overlay below.  Overlays
+  keep the top-right corner clear via `restart::reserved_top_right`
+  (`EditorOverlay::top_bar` and the Web overlay's status pills).
+- Tapping it restarts the whole of 120Pedal: `systemctl --user restart
+  120pedal-gui.service` when the user service is active, else re-execs the
+  current binary with its original argv (`CommandExt::exec`, same PID).
+  `$QZN3T_RESTART_CMD` overrides the command (`%self%` → current exe; used
+  by tests/dev).  Before the worker starts, the Settings overlay is closed
+  (`set_open(false)`) so the new process lands on the main screen and the
+  overlay's `update` drops any half-open password keyboard.  Button states:
+  `RESTART` → `RESTARTING` while the worker runs → `FAILED` for `FAILED_SHOW`
+  (5 s) if the command fails.  Distinct from Settings' RESTART MIDI DRIVER
+  (which only runs `examples/sinco_pedal`).
+
 ## Settings overlay (`gui/src/settings.rs`)
 
 - Master volume, brightness (sysfs backlight), tuner toggle, **Hotspot** toggle

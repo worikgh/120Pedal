@@ -1018,7 +1018,9 @@ impl Widget for WebOverlay {
             VAlign::Middle,
         );
         let pill_h = theme.px(26.0);
-        let mut x = rest.right();
+        // Keep the status pills clear of the always-on-top RESTART button
+        let reserved = crate::restart::reserved_top_right(&theme);
+        let mut x = (rest.right() - reserved.w).max(title.right() + theme.px(8.0));
         let mut pills: Vec<(String, Colour, bool)> = Vec::new();
         if stale {
             pills.push(("NO UPDATE".to_string(), WARN, true));

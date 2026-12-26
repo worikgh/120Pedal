@@ -1233,7 +1233,17 @@ impl Widget for SettingsOverlay {
     }
 
     fn update(&mut self, _canvas: &mut Canvas) -> bool {
-        self.state.lock().unwrap().poll()
+        let mut st = self.state.lock().unwrap();
+        if !st.is_open() {
+            // Closed from outside (e.g. the top-bar RESTART button): drop
+            // any half-open password keyboard so the next open starts clean
+            if self.password_buf.is_some() {
+                self.password_buf = None;
+                self.password_error = None;
+            }
+            self.active = None;
+        }
+        st.poll()
     }
 
     fn paint(&mut self, canvas: &mut Canvas) {

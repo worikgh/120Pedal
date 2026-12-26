@@ -40,11 +40,22 @@ pub trait Widget {
     fn on_pointer(&mut self, event: PointerEvent);
 }
 
+/// One overlay layer of a `Scene`
+struct Layer {
+    widgets: Vec<Box<dyn Widget>>,
+    /// Pass-through layers are painted above everything but only claim
+    /// pointer presses inside one of their widgets; events elsewhere fall
+    /// through to the layers below (the always-on-top RESTART button)
+    pass_through: bool,
+}
+
 /// The widgets of one screen, in paint order (last is topmost).
 pub struct Scene {
     base: Vec<Box<dyn Widget>>,
-    overlays: Vec<Vec<Box<dyn Widget>>>,
+    overlays: Vec<Layer>,
     router: PointerRouter,
+    /// The overlay layer that took the press of the current gesture
+    gesture_layer: Option<usize>,
 }
 
 impl Scene {
@@ -53,17 +64,34 @@ impl Scene {
             base: widgets,
             overlays: Vec::new(),
             router: PointerRouter::new(),
+            gesture_layer: None,
         }
     }
 
     /// Add an overlay layer (painted above the base layer; receives all
     /// input while visible)
     pub fn add_overlay(&mut self, widgets: Vec<Box<dyn Widget>>) {
-        self.overlays.push(widgets);
+        self.overlays.push(Layer {
+            widgets,
+            pass_through: false,
+        });
     }
 
-    fn layer_visible(layer: &[Box<dyn Widget>]) -> bool {
-        layer.iter().all(|w| w.is_visible())
+    /// Add a pass-through layer: it is painted above every other layer
+    /// (widgets that are visible are drawn on top of the screen), but a
+    /// pointer press only goes to it when it lands inside a widget of the
+    /// layer; otherwise the press goes to the topmost layer below that
+    /// claims it.  Used for the always-visible RESTART button so overlays
+    /// keep working everywhere else.
+    pub fn add_pass_through_layer(&mut self, widgets: Vec<Box<dyn Widget>>) {
+        self.overlays.push(Layer {
+            widgets,
+            pass_through: true,
+        });
+    }
+
+    fn layer_visible(layer: &Layer) -> bool {
+        layer.widgets.iter().any(|w| w.is_visible())
     }
 
     /// Index of the widget currently receiving captured input (tests)
@@ -84,33 +112,64 @@ impl Scene {
         self.overlays.iter().any(|o| Self::layer_visible(o))
     }
 
-    /// The topmost visible layer: the last visible overlay, else the base
+    /// Deliver a pointer event to the topmost layer that wants it.
+    ///
+    /// Layers are stacked bottom to top (base, then the overlays in the
+    /// order they were added; a pass-through layer sits above everything).
+    /// Ordinary overlay layers claim every event while visible; a
+    /// pass-through layer only claims a press that lands on one of its
+    /// visible widgets.  The layer that takes a press keeps the rest of the
+    /// gesture (moves and the release), even when the finger leaves it.
     pub fn pointer(&mut self, event: PointerEvent) {
-        let idx = self
-            .overlays
-            .iter()
-            .rposition(|o| Self::layer_visible(o))
-            .map(Some)
-            .unwrap_or(None);
-        match idx {
-            Some(i) => {
-                let layer = &mut self.overlays[i];
-                self.router.route(
-                    event,
-                    layer.as_mut_slice(),
-                    |w| w.bounds(),
-                    |w, e| w.on_pointer(e),
-                );
+        let is_press = event.kind == simple::event::MouseEventType::Down;
+        // A gesture in progress belongs to the layer that took the press
+        if let Some(i) = self.gesture_layer {
+            let layer = &mut self.overlays[i];
+            self.router.route(
+                event,
+                &mut layer.widgets,
+                |w| w.bounds(),
+                |w, e| w.on_pointer(e),
+            );
+            if !is_press && event.kind == simple::event::MouseEventType::Up {
+                self.gesture_layer = None;
             }
-            None => {
-                self.router.route(
-                    event,
-                    &mut self.base,
-                    |w| w.bounds(),
-                    |w, e| w.on_pointer(e),
-                );
-            }
+            return;
         }
+        let mut candidates: Vec<usize> = (0..self.overlays.len()).rev().collect();
+        for i in candidates.drain(..) {
+            let layer = &self.overlays[i];
+            if !Self::layer_visible(layer) {
+                continue;
+            }
+            if layer.pass_through {
+                let hit = is_press
+                    && layer
+                        .widgets
+                        .iter()
+                        .any(|w| w.is_visible() && w.bounds().contains(event.x, event.y));
+                if !hit {
+                    continue;
+                }
+            }
+            let layer = &mut self.overlays[i];
+            self.router.route(
+                event,
+                &mut layer.widgets,
+                |w| w.bounds(),
+                |w, e| w.on_pointer(e),
+            );
+            if is_press {
+                self.gesture_layer = Some(i);
+            }
+            return;
+        }
+        self.router.route(
+            event,
+            &mut self.base,
+            |w| w.bounds(),
+            |w, e| w.on_pointer(e),
+        );
     }
 
     /// Poll every widget (base and overlays); returns true if any
@@ -121,7 +180,7 @@ impl Scene {
             changed |= w.update(canvas);
         }
         for overlay in self.overlays.iter_mut() {
-            for w in overlay.iter_mut() {
+            for w in overlay.widgets.iter_mut() {
                 changed |= w.update(canvas);
             }
         }
@@ -136,8 +195,10 @@ impl Scene {
         }
         for overlay in self.overlays.iter_mut() {
             if Self::layer_visible(overlay) {
-                for w in overlay.iter_mut() {
-                    w.paint(canvas);
+                for w in overlay.widgets.iter_mut() {
+                    if w.is_visible() {
+                        w.paint(canvas);
+                    }
                 }
             }
         }

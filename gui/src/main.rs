@@ -27,6 +27,7 @@ mod effects;
 mod input;
 mod lv2;
 mod rect;
+mod restart;
 mod send_osc;
 mod settings;
 mod theme;
@@ -51,6 +52,8 @@ pub struct Layout {
     pub bar: RectF,
     pub mode: RectF,
     pub tuner: RectF,
+    /// The always-visible RESTART button (rightmost in the top bar)
+    pub restart: RectF,
     pub settings: RectF,
     pub mute: RectF,
     /// The area below the top bar holding the effect cards
@@ -69,6 +72,10 @@ pub fn layout(width: u16, height: u16, channels: usize) -> Layout {
     let bar_inner = bar.inset(gap);
     let but_w = (BUTTON_FRACTION * width as f32).round();
     let (mode, rest) = bar_inner.split_left(but_w);
+    // The RESTART button is the rightmost control, and is always visible
+    // (also over the overlays, in its own pass-through layer above them)
+    let restart = crate::restart::restart_bounds(&theme);
+    let (rest, _spacer) = rest.split_right(restart.w + gap);
     let (rest, mute) = rest.split_right(but_w);
     // The settings gear button is square, just left of the mute button
     let gear_w = bar_inner.h.min(but_w);
@@ -94,6 +101,7 @@ pub fn layout(width: u16, height: u16, channels: usize) -> Layout {
         bar,
         mode,
         tuner,
+        restart,
         settings,
         mute,
         body,
@@ -686,6 +694,18 @@ fn inner_main() -> Result<(), Box<dyn Error>> {
     }
     let settings_button = SettingsButton::new(lay.settings, settings_state.clone());
 
+    // Always-visible RESTART button (its own pass-through layer above every
+    // overlay, added at the end below).  Tapping it restarts 120Pedal; the
+    // Settings overlay is closed first (the overlay clears its own keyboard
+    // state when it sees itself closed) so the new process lands on the
+    // main screen.
+    let settings_state_for_restart = settings_state.clone();
+    let restart_button = restart::RestartButton::new(lay.restart, move || {
+        if let Ok(mut st) = settings_state_for_restart.lock() {
+            st.set_open(false);
+        }
+    });
+
     // Tuner state is shared between the compact read-out and the
     // full-screen overlay
     let tuner_state = Arc::new(Mutex::new(TunerState::new_controlled(tuner_control)));
@@ -805,6 +825,11 @@ fn inner_main() -> Result<(), Box<dyn Error>> {
         web_active_flag.store(true, std::sync::atomic::Ordering::SeqCst);
     }
     scene.add_overlay(vec![Box::new(web_overlay)]);
+
+    // The RESTART button is always visible: a pass-through layer above every
+    // overlay, so it paints on top of all screens but only claims taps on
+    // the button itself.
+    scene.add_pass_through_layer(vec![Box::new(restart_button)]);
 
     // Paint the background (top bar colour) then update the widgets so
     // their initial state is current before the first paint.
@@ -1042,8 +1067,17 @@ mod layout_tests {
             assert!(l.bar.contains_rect(&l.mode));
             assert!(l.bar.contains_rect(&l.tuner));
             assert!(l.bar.contains_rect(&l.mute));
+            assert!(l.bar.contains_rect(&l.settings));
+            assert!(l.bar.contains_rect(&l.restart));
             assert!(l.mode.right() <= l.tuner.x);
-            assert!(l.tuner.right() <= l.mute.x);
+            assert!(l.tuner.right() <= l.settings.x);
+            assert!(l.settings.right() <= l.mute.x);
+            assert!(l.mute.right() <= l.restart.x);
+            assert!(l.restart.right() <= w as f32);
+            assert!(
+                l.settings.right() <= l.mute.x && !l.settings.contains_rect(&l.tuner),
+                "settings overlaps the tuner at {w}x{h}"
+            );
             assert!(
                 l.mode.h >= theme.min_touch(),
                 "mode button too short at {w}x{h}"
@@ -1051,6 +1085,10 @@ mod layout_tests {
             assert!(
                 l.mute.h >= theme.min_touch(),
                 "mute button too short at {w}x{h}"
+            );
+            assert!(
+                l.restart.h >= theme.min_touch(),
+                "restart button too short at {w}x{h}"
             );
             assert!(!l.cards.is_empty());
             for (i, c) in l.cards.iter().enumerate() {

@@ -188,6 +188,8 @@ impl EditorOverlay {
         let inner = top.inset_xy(theme.pad(), theme.gap());
         let btn_w = theme.px(120.0).min(inner.w * 0.16);
         let (back, rest) = inner.split_left(btn_w);
+        // Leave the top-right corner to the always-on-top RESTART button
+        let (rest, _reserved) = rest.split_right(crate::restart::reserved_top_right(theme).w);
         let (rest, save) = rest.split_right(btn_w);
         let (rest, undo) = rest.split_right(btn_w);
         let gap = theme.gap();
