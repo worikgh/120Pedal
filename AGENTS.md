@@ -118,6 +118,26 @@ file current when behaviour changes.)
     `tools/pedal-web` unit).  The bridge writes the state file every second
     (`mod_ui_running`, `mod_host_running`, `fallback`, `open_board`,
     `selected_board`, `boards`), removes it on SIGTERM.
+  - `tools/mod-ui/modgui/` + `tools/mod-ui/install-modgui.py` — the modgui
+    assets (pedal pictures, knobs, stylesheets, `modgui.ttl`) of the 61
+    Guitarix LV2 bundles, from Patchstorage (the plugin cloud MODEP uses:
+    `https://patchstorage.com/gxtubescreamer/` → the rpi-aarch64 `.lv2.tar.gz`
+    has `modgui/screenshot-*.png` etc.) and the upstream `moddevices/guitarix`
+    source (MOD branch for `gxautowah`'s `modguis.ttl` and the JSON-meta
+    `gxmetal_amp`/`gxmetal_head`).  Asset bundles are stored deduplicated
+    (`common/<sha1>.<ext>`, per-bundle symlinks).  lilv/mod-ui only finds a
+    plugin's `modgui:gui` through the plugin's **own bundle** (`manifest.ttl`
+    `rdfs:seeAlso <modgui.ttl>`; `modgui:resourcesDirectory` etc. are
+    relative to it; a second bundle with the same URI loses to the
+    installed one), so `install-modgui.py` copies the files into
+    `$LV2_PATH/<bundle>` and adds the `seeAlso` to its `manifest.ttl`
+    (idempotent; `--check`; run from `setup.sh` and `examples/mod-ui`).
+    The `/var/modep/lv2/gx*.lv2` that were symlinks into `/usr/lib/lv2` were
+    copied to real directories (owned by puppy) first, as `debian-trim.sh`
+    wants.  Verified: `GET /effect/list` shows `gui.thumbnail` for 62/79
+    plugins, `/effect/image/thumbnail.png?uri=…` serves the PNG.  No
+    screenshot generation is done (the bridge's board thumbnails stay the
+    `_png_1x1` solid colour).
   - `tools/mod-ui/tests/` — `fake_host.py` (a fake mod-host: concurrent
     connections like mod-host) and `test_bridge.py`: run with
     `LV2_PATH=/var/modep/lv2 ~/.local/share/mod-ui-env/bin/python -m unittest
@@ -426,8 +446,11 @@ file current when behaviour changes.)
 - `cd lv2-sets && cargo build --release && ./target/release/lv2-sets check`
 - `perl -c cfgEffects`
 - bridge: `LV2_PATH=/var/modep/lv2 ~/.local/share/mod-ui-env/bin/python -m
-  unittest discover -s tools/mod-ui/tests -v` (18 tests: planner, JSON <->
-  mod-ui mapping, live bridge over fake host + temp PEDALS)
+  unittest discover -s tools/mod-ui/tests -v` (23 tests: planner, JSON <->
+  mod-ui mapping, live bridge over fake host + temp PEDALS, install-modgui
+  manifest merging)
+- `tools/mod-ui/install-modgui.py --check` (all 61 gx bundles have their
+  modgui assets next to the installed plugin)
 - `tools/mod-ui/setup.sh --check`
 - `pd` sanity of the mixer: `timeout 2 pd -noprefs -nogui -noaudio -stderr
   -path . -open qzn3t_mixer_8_1.pd` (no errors).

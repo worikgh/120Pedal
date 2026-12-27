@@ -75,6 +75,13 @@ if ! "${One20PedalHome}/tools/mod-ui/setup.sh" >>/tmp/120pedal-mod-ui-setup.log 
     echo "Warning examples/mod-ui: mod-ui setup incomplete, the fallback editor will be used:" >&2
     tail -5 /tmp/120pedal-mod-ui-setup.log >&2 || true
 fi
+# modgui assets (pedal pictures/knobs) of the Guitarix LV2 plugins: copied
+# into the installed bundles under LV2_PATH (tools/mod-ui/install-modgui.py,
+# idempotent; setup.sh runs it too, this catches a bundle reinstalled by apt)
+"${One20PedalHome}/tools/mod-ui/install-modgui.py" >>/tmp/120pedal-mod-ui-setup.log 2>&1 || {
+    echo "Warning examples/mod-ui: install-modgui.py failed, plugin pictures may be missing:" >&2
+    tail -3 /tmp/120pedal-mod-ui-setup.log >&2 || true
+}
 
 sudo systemctl restart modep-mod-ui
 echo "DBG examples/mod-ui End"

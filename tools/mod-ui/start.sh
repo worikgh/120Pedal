@@ -19,6 +19,9 @@ HOST="${MOD_HOST_ADDR:-127.0.0.1:5555}"
 PEDALS="${QZN3T_PEDALS_DIR:-${REPO}/PEDALS}"
 
 export QZN3T_PEDALS_DIR="${PEDALS}"
+# the 120Pedal LV2 set (gx_* with their modgui assets) — the unit sets it
+# too, this keeps a manual `start.sh` in step
+[ -n "${LV2_PATH:-}" ] || export LV2_PATH="/var/modep/lv2"
 [ -n "${MOD_UI_STATE_FILE:-}" ] || export MOD_UI_STATE_FILE="${HOME}/.cache/120pedal/mod-ui/state.json"
 [ -n "${MOD_DATA_DIR:-}" ] || export MOD_DATA_DIR="${HOME}/.cache/120pedal/mod-ui"
 export MOD_HOST_ADDR="${HOST}"

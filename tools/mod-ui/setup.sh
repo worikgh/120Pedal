@@ -165,6 +165,13 @@ if [ ! -f "${LIB}" ]; then
     exit 1
 fi
 
+# 4. modgui assets (pedal pictures, knobs, stylesheets) for the installed
+#    Guitarix LV2 plugins: mod-ui only finds a plugin's modgui through the
+#    plugin's own bundle (manifest rdfs:seeAlso <modgui.ttl>), so the asset
+#    bundles in tools/mod-ui/modgui/ are copied into $LV2_PATH/<bundle>.
+#    Best effort: a read-only LV2 dir only means the default pedal picture.
+"${HERE}/install-modgui.py" || echo "Warning tools/mod-ui/setup.sh: install-modgui.py reported problems" >&2
+
 MISSING=""
 check_ready
 if [ -n "${MISSING}" ]; then

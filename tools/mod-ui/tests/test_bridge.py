@@ -362,6 +362,78 @@ class BridgeCtxTests(unittest.TestCase):
         self.assertIn(("effect_2/out", "playback_1"), conns)
 
 
+def _load_install_modgui():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("install_modgui", TOOLS / "install-modgui.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class InstallModguiTests(unittest.TestCase):
+    """tools/mod-ui/install-modgui.py: merging the modgui assets into the
+    installed LV2 bundles (manifest seeAlso + files next to the plugin)."""
+
+    def setUp(self):
+        self.im = _load_install_modgui()
+
+    def test_add_see_also_appends_to_every_plugin(self):
+        m = ("<http://x/a>\n    a lv2:Plugin ;\n    rdfs:seeAlso <a.ttl> .\n\n"
+             "<http://x/b>\n    a lv2:Plugin ;\n    rdfs:seeAlso <b.ttl>  .\n")
+        out = self.im.add_see_also(m, "modgui.ttl")
+        self.assertEqual(out.count("<modgui.ttl>"), 2)
+        self.assertRegex(out, r"rdfs:seeAlso <a\.ttl>,\s*<modgui\.ttl>\s*\.")
+        self.assertRegex(out, r"rdfs:seeAlso <b\.ttl>,\s*<modgui\.ttl>\s*\.")
+        # idempotent: a second run changes nothing
+        self.assertEqual(self.im.add_see_also(out, "modgui.ttl"), out)
+
+    def test_add_see_also_handles_a_list(self):
+        m = "<http://x/a>\n    rdfs:seeAlso <a.ttl> ,\n                 <b.ttl> .\n"
+        out = self.im.add_see_also(m, "modgui.ttl")
+        self.assertIn("<modgui.ttl>", out)
+        self.assertEqual(out.count("rdfs:seeAlso"), 1)
+        self.assertEqual(self.im.add_see_also(out, "modgui.ttl"), out)
+
+    def test_drop_see_also_removes_a_stale_reference(self):
+        m = "rdfs:seeAlso <a.ttl>, <modgui.ttl>, <modguis.ttl>.\n"
+        out = self.im.drop_see_also(m, "modgui.ttl")
+        self.assertEqual(out, "rdfs:seeAlso <a.ttl>, <modguis.ttl>.\n")
+        out = self.im.drop_see_also(out, "modguis.ttl")
+        self.assertEqual(out, "rdfs:seeAlso <a.ttl>.\n")
+
+    def test_gui_ttl_prefers_modguis(self):
+        d = Path(tempfile.mkdtemp(prefix="modgui-ttl-"))
+        try:
+            (d / "modgui.ttl").write_text("")
+            self.assertEqual(self.im.gui_ttl(d), "modgui.ttl")
+            (d / "modguis.ttl").write_text("")
+            self.assertEqual(self.im.gui_ttl(d), "modguis.ttl")
+            (d / "modgui.ttl").unlink()
+            self.assertEqual(self.im.gui_ttl(d), "modguis.ttl")
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_install_bundle_copies_and_references(self):
+        tmp = Path(tempfile.mkdtemp(prefix="modgui-install-"))
+        try:
+            assets = tmp / "assets" / "foo.lv2"
+            (assets / "modgui").mkdir(parents=True)
+            (assets / "modgui.ttl").write_text("<http://x/foo#foo>\n    modgui:gui [ modgui:resourcesDirectory <modgui> ] .\n")
+            (assets / "modgui" / "screenshot-foo.png").write_bytes(b"\x89PNG\r\n\x1a\nfoo")
+            bundle = tmp / "lv2" / "foo.lv2"
+            bundle.mkdir(parents=True)
+            (bundle / "manifest.ttl").write_text("<http://x/foo#foo>\n    rdfs:seeAlso <foo.ttl> .\n")
+            ok, msg = self.im.install_bundle(assets, bundle, check=True)
+            self.assertFalse(ok, "check must report the missing assets")
+            ok, msg = self.im.install_bundle(assets, bundle, check=False)
+            self.assertTrue(ok, msg)
+            self.assertEqual((bundle / "modgui" / "screenshot-foo.png").read_bytes(), b"\x89PNG\r\n\x1a\nfoo")
+            self.assertIn("<modgui.ttl>", (bundle / "manifest.ttl").read_text())
+            self.assertTrue(self.im.install_bundle(assets, bundle, check=True)[0])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 def _ws(port):
     s = socket.create_connection(("127.0.0.1", port), timeout=5)
     key = __import__("base64").b64encode(os.urandom(16)).decode()
