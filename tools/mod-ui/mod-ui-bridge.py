@@ -1435,10 +1435,13 @@ def models_from_board(pb, board: dict) -> list[dict]:
 # ---------------------------------------------------------------------------
 
 def run_bridge(args) -> int:
-    if os.environ.get("MOD_UI_FAULTHANDLER") == "1":
-        # debugging: `kill -USR1 <pid>` dumps every thread's stack
-        import faulthandler
-        faulthandler.register(signal.SIGUSR1, all_threads=True)
+    # Always dump the Python stack on a fatal signal (SIGSEGV etc. — e.g.
+    # a lilv/libmod_utils crash in a handler) and on `kill -USR1 <pid>`:
+    # the traceback goes to stderr (journalctl -u modep-mod-ui).  Cheap and
+    # the only clue when the C stack segfaults inside a request handler.
+    import faulthandler
+    faulthandler.enable()
+    faulthandler.register(signal.SIGUSR1, all_threads=True)
     pedals = Path(args.pedals_dir)
     data_dir = Path(args.data_dir)
     setup_environment(pedals, args.port, data_dir)
