@@ -736,11 +736,13 @@ class Bridge:
         if self.host is None or not self.edit_bus:
             return
         if not board_name:
-            # the Default (empty) board: release the edit bus
+            # the Default (empty) board: release the edit bus (nothing audible)
             with ctx.STATE.lock, self.host.lock:
                 err = self.host.transact(pb.load_boards(self.pedals), pb.load_switches(self.pedals), None)
                 if err:
                     print("Error mod-ui-bridge: release bus:", err, file=sys.stderr, flush=True)
+                if not pb.mixer_running():
+                    self.host.web_audition_sweep(set())
             return
         with ctx.STATE.lock, self.host.lock:
             if not self.host.ready or (self.host.pids and pb.host_pid() != self.host.pids):
@@ -770,6 +772,14 @@ class Bridge:
             elif self.host.state.edit_bus_board == board_name:
                 new_ids = list(self.host.state.edit_bus_private[:n])
             self.ids = {i: hh for i, hh in enumerate(new_ids)}
+            # WEB mode (no mixer): the board being opened is the only one
+            # that may feed mod-monitor:in_1 / take system:capture_1 —
+            # sweep away a previous open board's leftover connections
+            if not pb.mixer_running():
+                swept = self.host.web_audition_sweep(set(new_ids))
+                if swept:
+                    print("DBG mod-ui-bridge: web audition sweep disconnected:",
+                          ", ".join(swept), file=sys.stderr, flush=True)
 
     def rebase(self, h, board_name: str | None) -> None:
         """After mod-ui's load: mod-host holds the planner's numbering and

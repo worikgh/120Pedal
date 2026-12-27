@@ -89,10 +89,23 @@ file current when behaviour changes.)
     (`/pedalboard/list`, `remove`, `factorycopy`, `image`, `info` via
     modtools patch; adds `/api/state`, `/api/live` and a small LIVE pill on
     the page).  Behaviour: opening a board (load_bundle) = audition: planner
-    puts it on the edit bus (mixer input 9; shares the switch chain when the
-    board is assigned, private instances above the planner's numbers when
-    not, released when another board loads/reset); the selected switch's
-    route is never touched.  mod-ui's plugin ids (`/graph/effect_<N>`,
+    puts it on the edit bus (mixer input 9; in **WEB mode** the mixer is not
+    running so the audition target is `mod-monitor:in_1` — mod-host's
+    monitor, what mod-ui's `/graph/playback_1` maps to, played out of
+    `system:playback_1`; `pedalplan.audition_target()` picks by
+    `mixer_running()` = `qzn3t_mixer:input_9` in `jack_lsp`; `jack_lsp` exits
+    0 with no output for a missing port, look at stdout).  Only the board
+    open in the browser is audible in WEB: opening another board disconnects
+    the previous one's `effect_last:out → mod-monitor:in_1` (planner
+    edit_bus_route) and `Host.web_audition_sweep` (called before the load)
+    disconnects any other `effect_N:out → mod-monitor:in_1` /
+    `system:capture_1 → effect_N:in` / dry `capture_1 → mod-monitor:in_1`
+    left over (the patched `Host.reset` does not send `remove -1`, so
+    mod-ui's old `load_pb_connections` connections would otherwise stay);
+    opening an assigned board shares the switch chain, an unassigned one
+    gets private instances above the planner's numbers, released when
+    another board loads/reset.  The selected switch's route (mixer input N)
+    is never connected in WEB.  mod-ui's plugin ids (`/graph/effect_<N>`,
     `effect_<id>`) are mapped to the planner's instance numbers; a new
     plugin gets a fresh number above the assigned slots' strides
     (`(slot-1)*8+1..+8`).  Parameter changes / bypass / plugin drags write
@@ -462,9 +475,9 @@ file current when behaviour changes.)
 - `cd lv2-sets && cargo build --release && ./target/release/lv2-sets check`
 - `perl -c cfgEffects`
 - bridge: `LV2_PATH=/var/modep/lv2 ~/.local/share/mod-ui-env/bin/python -m
-  unittest discover -s tools/mod-ui/tests -v` (25 tests: planner, JSON <->
+  unittest discover -s tools/mod-ui/tests -v` (27 tests: planner, JSON <->
   mod-ui mapping, live bridge over fake host + temp PEDALS, install-modgui
-  manifest merging, screenshot render)
+  manifest merging, screenshot render, WEB audition target)
 - `tools/mod-ui/install-modgui.py --check` (all 61 gx bundles have their
   modgui assets next to the installed plugin)
 - `tools/mod-ui/setup.sh --check`

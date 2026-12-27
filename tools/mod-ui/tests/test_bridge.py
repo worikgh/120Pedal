@@ -170,6 +170,36 @@ class PlannerTests(unittest.TestCase):
         self.assertIn(("connect", "effect_2:out", "qzn3t_mixer:input_9"), ops)
         self.assertFalse(any(op[0] == "add" for op in ops), ops)
 
+    def test_web_mode_auditions_on_the_monitor_not_the_mixer(self):
+        # WEB mode: no mixer (pd stopped) -> the open board goes to mod-host's
+        # monitor input (mod-monitor:in_1 -> system:playback_1); opening
+        # another board disconnects the previous one so only one is heard
+        web = pedalplan.AUDITION_TARGET_WEB
+        old = self._state(self.initial)
+        t, ops = pedalplan.target_state(self.assignment, self.boards, 1, "Amp", old, audition=web)
+        # Amp is slot 1's board = the selected one: its input is already on
+        # the (live) selected route, only the monitor output is new
+        self.assertIn(("connect", "effect_2:out", web), ops)
+        self.assertNotIn(("connect", "effect_2:out", "qzn3t_mixer:input_9"), ops)
+        # switch the open board to Fuzz (slot 2, effect 9)
+        st = self._state(t)
+        t2, ops2 = pedalplan.target_state(self.assignment, self.boards, 1, "Fuzz", st, audition=web)
+        self.assertIn(("disconnect", "effect_2:out", web), ops2)
+        self.assertIn(("connect", "effect_9:out", web), ops2)
+        self.assertIn(("connect", "system:capture_1", "effect_9:in"), ops2)
+        # leaving the bus (Default) disconnects the last board
+        st2 = self._state(t2)
+        t3, ops3 = pedalplan.target_state(self.assignment, self.boards, 1, None, st2, audition=web)
+        self.assertIn(("disconnect", "effect_9:out", web), ops3)
+        self.assertEqual(t3.edit_bus_route, [])
+
+    def test_audition_target_matches_the_mixer(self):
+        self.assertEqual(pedalplan.AUDITION_TARGET_MIXER, "qzn3t_mixer:input_9")
+        self.assertEqual(pedalplan.AUDITION_TARGET_WEB, "mod-monitor:in_1")
+        self.assertEqual(pedalplan.audition_target(),
+                         pedalplan.AUDITION_TARGET_MIXER if pedalplan.mixer_running()
+                         else pedalplan.AUDITION_TARGET_WEB)
+
     def test_edit_bus_private_instances_are_reused_then_released(self):
         # an unassigned board on the edit bus gets private instances above
         # the highest number in use (1..9 → 10, 11) and the same board stays
@@ -708,8 +738,12 @@ class BridgeLiveTests(unittest.TestCase):
             inst = self._host_instances()
             # private edit-bus instance above the planner's numbers: 1,2 (Amp) 9 (Fuzz) -> 10
             self.assertIn(10, inst, inst)
+            # the audition target: the mixer's edit bus in LIVE, mod-host's
+            # monitor input in WEB (there is no mixer then)
+            aud = pedalplan.audition_target()
+            self.assertIn(aud, (pedalplan.AUDITION_TARGET_MIXER, pedalplan.AUDITION_TARGET_WEB))
             self.assertIn(("system:capture_1", "effect_10:in"), self.fake.connections)
-            self.assertIn(("effect_10:out", "qzn3t_mixer:input_9"), self.fake.connections)
+            self.assertIn(("effect_10:out", aud), self.fake.connections)
             # selected switch route (slot 1 = Amp) untouched
             self.assertIn(("system:capture_1", "effect_1:in"), self.fake.connections)
             self.assertIn(("effect_2:out", "qzn3t_mixer:input_1"), self.fake.connections)
@@ -719,8 +753,8 @@ class BridgeLiveTests(unittest.TestCase):
             _ws_read(s, buf, 1.0)
             inst = self._host_instances()
             self.assertNotIn(10, inst)
-            self.assertNotIn(("effect_10:out", "qzn3t_mixer:input_9"), self.fake.connections)
-            self.assertIn(("effect_9:out", "qzn3t_mixer:input_9"), self.fake.connections)  # assigned -> shared
+            self.assertNotIn(("effect_10:out", aud), self.fake.connections)
+            self.assertIn(("effect_9:out", aud), self.fake.connections)  # assigned -> shared
         finally:
             s.close()
 

@@ -36,6 +36,52 @@ DEFAULT_HOST = os.environ.get("MOD_HOST_ADDR") or "127.0.0.1:5555"
 EDIT_BUS_CHANNEL = 9
 SLOT_STRIDE = 8
 EDIT_BUS_KEY = 255
+# Where the auditioned (open) board's output goes: in LIVE the mixer's
+# edit-bus channel; in WEB there is no mixer (examples/mod-ui stops pd) so
+# mod-host's monitor input (what mod-ui's `/graph/playback_1` maps to via
+# `_fix_host_connection_port`), which the monitor client plays out of
+# `system:playback_1`.
+AUDITION_TARGET_MIXER = f"qzn3t_mixer:input_{EDIT_BUS_CHANNEL}"
+AUDITION_TARGET_WEB = "mod-monitor:in_1"
+_mixer_alive: tuple[float, bool] = (0.0, False)
+
+
+def mixer_running() -> bool:
+    """True when the LIVE-mode mixer (`qzn3t_mixer`, pd) is on JACK."""
+    global _mixer_alive
+    now = time.monotonic()
+    if now - _mixer_alive[0] < 1.0:
+        return _mixer_alive[1]
+    try:
+        # NB jack_lsp exits 0 with no output when the port does not exist:
+        # look at what it printed, not at the exit code
+        r = subprocess.run(["jack_lsp", f"qzn3t_mixer:input_{EDIT_BUS_CHANNEL}"],
+                           capture_output=True, text=True, timeout=2)
+        alive = f"qzn3t_mixer:input_{EDIT_BUS_CHANNEL}" in r.stdout.split()
+    except Exception:
+        alive = False
+    _mixer_alive = (now, alive)
+    return alive
+
+
+def audition_target() -> str:
+    return AUDITION_TARGET_MIXER if mixer_running() else AUDITION_TARGET_WEB
+
+
+def jack_connections_to(port: str) -> list[str]:
+    """The ports connected to JACK port `port` (`jack_lsp -c <port>`)."""
+    try:
+        r = subprocess.run(["jack_lsp", "-c", port], capture_output=True, text=True, timeout=2)
+    except Exception:
+        return []
+    if r.returncode != 0:
+        return []
+    out = []
+    for line in r.stdout.splitlines()[1:]:
+        p = line.strip()
+        if p:
+            out.append(p)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -367,7 +413,8 @@ class Target:
 
 
 def target_state(assignment: dict, boards: list[dict], selected: int | None,
-                 edit_bus_board: str | None, old: HostState) -> tuple[Target, list[tuple]]:
+                 edit_bus_board: str | None, old: HostState,
+                 audition: str = AUDITION_TARGET_MIXER) -> tuple[Target, list[tuple]]:
     by_name = {b["name"]: b for b in boards}
     old_numbers = set(old.instances.values())
     next_free = max(old_numbers, default=0) + 1
@@ -463,7 +510,7 @@ def target_state(assignment: dict, boards: list[dict], selected: int | None,
                      if slot is not None and (slot, i) in instances]
         else:
             chain = list(bus_private)
-        edit_bus_route = activation_links(bus_board, chain, f"qzn3t_mixer:input_{EDIT_BUS_CHANNEL}")
+        edit_bus_route = activation_links(bus_board, chain, audition)
     t = Target()
     t.instances = instances
     t.internal_links = internal
@@ -680,7 +727,8 @@ class Host:
             if sel != self.state.selected_slot:
                 self.sync_selected()
             old = self.state
-            target, ops = target_state(assignment, boards, sel, edit_bus_board, old)
+            target, ops = target_state(assignment, boards, sel, edit_bus_board, old,
+                                       audition=audition_target())
             err = None
             if ops and self.host.running():
                 err = self.run_ops(ops)
@@ -743,6 +791,32 @@ class Host:
 
     def disconnect(self, port_from: str, port_to: str, timeout: float = 1.5) -> tuple[bool, str]:
         return self.host.request(f"disconnect {port_from} {port_to}", timeout=timeout)
+
+    def web_audition_sweep(self, keep: set[int]) -> list[str]:
+        """WEB mode: make `mod-monitor:in_1` (the monitor that plays out of
+        system:playback_1) and `system:capture_1` connect only to the chain
+        `keep` — disconnect any other `effect_N:out`/`effect_N:in` left over
+        from a previously open board (the planner's state can drift: a
+        mod-host restart, a foot-switch connection left by jack_midi, the
+        old target `qzn3t_mixer:input_9`).  Returns the ports disconnected."""
+        done: list[str] = []
+        for conn in jack_connections_to(AUDITION_TARGET_WEB):
+            if conn == "system:capture_1" and not keep:
+                # the Default (empty) board's dry pass-through: fine while
+                # it is open, not when a real board is playing
+                continue
+            m = re.match(r"^effect_(\d+):out$", conn)
+            if (m and int(m.group(1)) not in keep) or (conn == "system:capture_1" and keep):
+                ok, _ = self.disconnect(conn, AUDITION_TARGET_WEB)
+                if ok:
+                    done.append(f"{conn} -> {AUDITION_TARGET_WEB}")
+        for conn in jack_connections_to("system:capture_1"):
+            m = re.match(r"^effect_(\d+):in$", conn)
+            if m and int(m.group(1)) not in keep:
+                ok, _ = self.disconnect("system:capture_1", conn)
+                if ok:
+                    done.append(f"system:capture_1 -> {conn}")
+        return done
 
     def param_set(self, instance: int, symbol: str, value: float) -> tuple[bool, str]:
         """Send one parameter to a running instance (throttling is the
