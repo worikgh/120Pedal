@@ -41,6 +41,10 @@ use rect::{Align, Canvas, RectF, VAlign};
 use theme::*;
 use widget::{Scene, Widget};
 
+/// Set by the SIGTERM/SIGINT/SIGHUP handler: the main loop exits on the
+/// next iteration (see `main`).  A signal-handler boolean, nothing more.
+static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The top-bar height and side-button width, as fractions of the window
 /// (reference layout: 1280x640).
 pub const BAR_FRACTION: f32 = 0.20;
@@ -946,6 +950,13 @@ fn inner_main() -> Result<(), Box<dyn Error>> {
     // pedal.  `last_bus_level` is the value last sent as OSC `/v/9`.
     let mut last_bus_level: Option<f32> = None;
     loop {
+        // SIGTERM (systemd stop/restart, shutdown, logout): exit cleanly
+        // instead of blocking systemd until it SIGKILLs the whole cgroup,
+        // which used to freeze the GUI for the stop timeout and then pull
+        // mod-host / the mixer out from under JACK mid-buffer (xrun storm).
+        if STOP.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
         // Wait for input while idle unless a repaint is already due
         if !needs_paint {
             let alive = canvas.app.window.wait_event(IDLE_WAIT_MS);
@@ -1033,6 +1044,16 @@ fn resend_mixer_levels(
 
 fn main() {
     eprintln!("DBG gui: PID {}", std::process::id());
+    // Catch SIGTERM/SIGINT/SIGHUP and set `STOP`; the main loop checks it
+    // at most `IDLE_WAIT_MS` later and exits, closing the SDL window and
+    // letting the process teardown (run.sh exits too).  Threads with
+    // blocking waits are detached, so process::exit does not wait for them.
+    #[cfg(unix)]
+    {
+        let _ = ctrlc::set_handler(|| {
+            STOP.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+    }
     if let Err(err) = inner_main() {
         eprintln!("Error qzn3t_gui: inner_main: {err}");
     }

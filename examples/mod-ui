@@ -2,6 +2,9 @@
 set -e
 echo "DBG examples/mod-ui Start"
 
+SCRIPT_PATH=$(realpath "$0")
+SCRIPT_DIR=$(dirname "$SCRIPT_PATH")
+One20PedalHome=$(dirname "$SCRIPT_DIR")
 # Function to kill a process and wait for it to exit
 kill_and_wait() {
     local process_name=$1
@@ -37,6 +40,41 @@ kill_and_wait "pd" || exit 1
 
 # # Must sleep here or it will not work.  Frustrating
 # sleep 1
+
+# The web editor edits the PEDALS files and the host's own mod-host: put the
+# mod-host up with the generated boards loaded (exactly what examples/qzn3t
+# does: mod-host -p 5555, LV2_PATH=/var/modep/lv2, PEDALS/Initialise), then
+# (re)start the web server.  The WEB screen shows mod-host ON and the loaded
+# board with its plugins.
+( cd "${One20PedalHome}" || exit 1
+  export LV2_PATH=/var/modep/lv2
+  nohup ./mod-host/mod-host -p 5555 >>/tmp/qzn3t-mod-ui.log 2>&1 &
+  # mod-host forks its worker and returns
+  for _ in $(seq 1 20); do
+      pgrep -x mod-host >/dev/null && break
+      sleep 0.1
+  done )
+# wait for mod-host's socket to answer (param_get -> resp -3 when up; dash
+# has no /dev/tcp, so ask via python)
+i=0
+while [ $i -lt 30 ]; do
+    if python3 -c "import socket;s=socket.create_connection(('127.0.0.1',5555),0.5);s.sendall(b'param_get 1 :bypass\0');print(s.recv(64));s.close()" 2>/dev/null | grep -q '^resp'; then break; fi
+    sleep 0.1; i=$((i+1))
+done
+if [ -f "${One20PedalHome}/PEDALS/Initialise" ]; then
+    ( cd "${One20PedalHome}" && ./cfgEffects --generated ) >/dev/null 2>&1 || true
+fi
+
+# Which web editor?  The bridge wrapper (tools/mod-ui/mod-ui-bridge.py, run by
+# the modep-mod-ui unit) uses the real mod-ui (the `mod-ui/` submodule)
+# bridged to the PEDALS JSON model when its venv + libmod_utils.so are ready
+# (tools/mod-ui/setup.sh --check); otherwise it logs why and runs the
+# stdlib-Python fallback editor (tools/pedal-web/mod-ui) itself.  Run setup
+# here so a missing venv/lib is installed/compiled on the first WEB tap.
+if ! "${One20PedalHome}/tools/mod-ui/setup.sh" >>/tmp/120pedal-mod-ui-setup.log 2>&1; then
+    echo "Warning examples/mod-ui: mod-ui setup incomplete, the fallback editor will be used:" >&2
+    tail -5 /tmp/120pedal-mod-ui-setup.log >&2 || true
+fi
 
 sudo systemctl restart modep-mod-ui
 echo "DBG examples/mod-ui End"

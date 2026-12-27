@@ -1201,6 +1201,7 @@ mod tests {
             plugins: vec![Plugin { uri: "http://x/a".into(), params: Default::default() }],
             pipes: vec![],
             volume: None,
+            extras: Default::default(),
         };
         pedal_state::save_board(&board, &dir).unwrap();
         pedal_state::save_assignment(

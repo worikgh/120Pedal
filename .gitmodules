@@ -8,3 +8,7 @@
 [submodule "basic-pure-data-audio-effects"]
 	path = basic-pure-data-audio-effects
 	url = https://github.com/AndrewLngdn/basic-pure-data-audio-effects.git
+[submodule "mod-ui"]
+	path = mod-ui
+	url = https://github.com/worikgh/mod-ui.git
+	branch = master

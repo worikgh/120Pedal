@@ -75,6 +75,13 @@ pub struct Board {
     /// no volume stored yet (fall back to `.state`'s `choices`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume: Option<f32>,
+    /// Additive fields 120Pedal does not use itself, kept verbatim through a
+    /// load/save round-trip: the mod-ui bridge stores each plugin's canvas
+    /// position as `layout: [[x, y], ...]` and the pedalboard canvas as
+    /// `size: {"w": .., "h": ..}` in the board JSON.  The local editor ignores
+    /// them but must not drop them when it saves the board.
+    #[serde(flatten)]
+    pub extras: BTreeMap<String, serde_json::Value>,
 }
 
 impl Board {
@@ -86,6 +93,7 @@ impl Board {
             plugins: Vec::new(),
             pipes: Vec::new(),
             volume: None,
+            extras: BTreeMap::new(),
         }
     }
 
@@ -746,6 +754,7 @@ pub fn import_ttl(text: &str, fallback_name: &str) -> ImportedBoard {
             plugins,
             pipes,
             volume: None,
+            extras: Default::default(),
         },
         warnings,
     }
@@ -1297,6 +1306,7 @@ mod tests {
             plugins,
             pipes: Vec::new(),
             volume: None,
+            extras: Default::default(),
         }
     }
 
@@ -1605,6 +1615,42 @@ mod tests {
     }
 
     #[test]
+    fn additive_bridge_fields_deserialize_and_survive_a_save() {
+        // The mod-ui bridge stores layout/size in the board JSON (fields the
+        // local editor does not use): they must deserialize and must not be
+        // dropped when the local editor saves the board back.
+        let dir = temp_dir("layout");
+        fs::create_dir_all(dir.join("boards")).unwrap();
+        let json = r##"{
+            "version": 1,
+            "name": "Overdrive",
+            "colour": "#e55353",
+            "plugins": [
+                {"uri": "http://x/a", "params": {"DRIVE": 0.5}},
+                {"uri": "http://x/b", "params": {}}
+            ],
+            "volume": 0.5,
+            "layout": [[111.0, 222.0], [333.0, 444.0]],
+            "size": {"w": 810, "h": 460}
+        }"##;
+        fs::write(dir.join("boards/Overdrive.json"), json).unwrap();
+        let boards = load_boards(&dir).unwrap();
+        assert_eq!(boards.len(), 1);
+        let b = &boards[0];
+        assert_eq!(b.name, "Overdrive");
+        assert_eq!(b.plugins.len(), 2);
+        assert_eq!(b.volume, Some(0.5));
+        assert_eq!(b.extras["layout"][0][0], 111.0);
+        assert_eq!(b.extras["size"]["w"], 810);
+        // saving the board back (what the local editor's SAVE does) keeps them
+        save_board(b, &dir).unwrap();
+        let again = load_boards(&dir).unwrap();
+        assert_eq!(again[0].extras["layout"][1][1], 444.0);
+        assert_eq!(again[0].extras["size"]["h"], 460);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn assignment_round_trip_and_missing_file_defaults_to_pedal_slots() {
         let dir = temp_dir("assign");
         let board_dir = dir.join("boards");
@@ -1712,6 +1758,7 @@ mod tests {
             plugins: vec![Plugin { uri: "http://x/a".into(), params: Default::default() }],
             pipes: vec![],
             volume: None,
+            extras: Default::default(),
         };
         save_board(&b, &dir).unwrap();
         // Stale content from a previous assignment is replaced by an empty file

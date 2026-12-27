@@ -3,3 +3,5 @@ PEDALS/*
 midi_driver/examples/*
 Presentation
 BU
+__pycache__/
+*.pyc

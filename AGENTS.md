@@ -54,12 +54,105 @@ file current when behaviour changes.)
   `SLOT_STRIDE = 8`: switch N's chain instance numbers start at
   `(N-1)*8+1`.
 - `gui/src/web_mode.rs` — Web-mode overlay: polls `/proc` (mod-ui/mod-host
-  running), `/var/modep/pedalboards/*.pedalboard/<name>.ttl` (MOD board
+  running), `PEDALS/boards/*.json` + `switches.json` + `.state` (the 120Pedal
+  boards; mod-ui `.ttl` pedalboards only when there are no JSON boards),
+  `/var/modep/pedalboards/*.pedalboard/<name>.ttl` (MOD board
   `.ttl`: `<effect_N>` blocks with `lv2:prototype`, `pedal:instanceNumber`,
   and `<effect_N/SYMBOL>` blocks with `ingen:value`; older ingen graph
   `.ttl` too), and mod-host `pedalboard`/`preset` for the loaded board;
   `--web` / `--mod-ui-pedalboards DIR` / `$MOD_UI_PEDALBOARDS_DIR` for
   screenshots/tests.  `gui/qzn3t_mod_ui.sh` accepts `true|false|web`.
+- **`mod-ui/` — git submodule** (`https://github.com/worikgh/mod-ui`, pinned
+  at `4ee3723`, branch `master`): the real upstream-derived mod-ui, unmodified.
+  WEB mode runs it through the bridge `tools/mod-ui/mod-ui-bridge.py` (which
+  imports `mod.webserver` from the submodule and starts it with `webserver.run()`
+  on port 80: `server.py` hardcodes 8888).  The bridge redirects mod-ui's
+  storage + host access onto the 120Pedal model:
+  - `tools/mod-ui/pedalplan.py` — the Python port of `gui/src/lv2/plan.rs`
+    (planner, instance allocation, edit-bus audition, selected route
+    untouched) + the PEDALS JSON helpers; the fallback editor imports it too.
+  - `tools/mod-ui/bridge_ctx.py` — PEDALS board JSON <-> mod-ui bundle
+    (mirror bundles under `$MOD_DATA_DIR/pedalboards`, rewritten from the
+    JSON before every read), `get_pedalboard_info` structure from JSON
+    (`layout` -> canvas x/y, `:bypass` -> `bypassed`), TTL writer (upstream
+    `save_state_mainfile` format; readable by modtools/lilv).
+  - `tools/mod-ui/mod-ui-bridge.py` — monkey-patches `mod.host.Host`
+    (`load`, `init_host`, `save`, `reset`, `add_plugin`, `remove_plugin`,
+    `param_set`, `bypass`, `set_position`, `set_pedalboard_size`, the
+    instance-id mapping of the command strings) and the webserver handlers
+    (`/pedalboard/list`, `remove`, `factorycopy`, `image`, `info` via
+    modtools patch; adds `/api/state`, `/api/live` and a small LIVE pill on
+    the page).  Behaviour: opening a board (load_bundle) = audition: planner
+    puts it on the edit bus (mixer input 9; shares the switch chain when the
+    board is assigned, private instances above the planner's numbers when
+    not, released when another board loads/reset); the selected switch's
+    route is never touched.  mod-ui's plugin ids (`/graph/effect_<N>`,
+    `effect_<id>`) are mapped to the planner's instance numbers; a new
+    plugin gets a fresh number above the assigned slots' strides
+    (`(slot-1)*8+1..+8`).  Parameter changes / bypass / plugin drags write
+    the board JSON (`params`, `layout`; geometry `size`); Save writes the
+    JSON (rename keeps the file and updates `switches.json`; "Save as" makes
+    a new board and mod-ui edits it) + `lv2-sets write`; the delete button
+    (`/pedalboard/remove/`) removes the JSON.  `snapshots.json` /
+    `addressings.json` stay in the mirror bundle (not in the JSON); the
+    board JSON's additive `layout`/`size` fields round-trip through
+    `pedal_state::Board.extras` (kept by the local editor's save).
+  - `tools/mod-ui/setup.sh` — idempotent: venv at `~/.local/share/mod-ui-env`
+    (`$MOD_UI_VENV`), pip offline from the wheelhouse
+    `~/.cache/120pedal/mod-ui-wheels` (`setup.sh --download` once with
+    network), `make -C mod-ui/utils` -> `mod-ui/utils/libmod_utils.so`.
+    `setup.sh --check` exit 0 when ready.  Python 3.13 needs tornado 4.5.3
+    (not 6.x: `gen.Task`/`web.asynchronous`), and `collections.MutableMapping`
+    is patched by a `.pth` + `modui_compat.py` in the venv (no submodule file
+    is edited; a venv `sitecustomize.py` would be shadowed by Debian's).
+  - `tools/mod-ui/start.sh` — the unit's `ExecStart`: runs the bridge with
+    the venv python when `setup.sh --check` passes, else logs why and runs
+    the fallback editor (`--fallback`, system python).  `MOD_UI_FORCE_FALLBACK=1`
+    forces the fallback.
+  - `tools/mod-ui/mod-ui.service` + `install.sh` — the `modep-mod-ui` unit
+    (User=puppy, `QZN3T_PEDALS_DIR`, `MOD_HOST_ADDR`, `MOD_DATA_DIR`
+    `~/.cache/120pedal/mod-ui`, `MOD_UI_STATE_FILE`
+    `~/.cache/120pedal/mod-ui/state.json`, `LV2_PATH=/var/modep/lv2`).  Port 80
+    as user puppy via `sudo -n sysctl net.ipv4.ip_unprivileged_port_start=80`
+    (the bridge sets it when binding fails; `install.sh` replaces the
+    `tools/pedal-web` unit).  The bridge writes the state file every second
+    (`mod_ui_running`, `mod_host_running`, `fallback`, `open_board`,
+    `selected_board`, `boards`), removes it on SIGTERM.
+  - `tools/mod-ui/tests/` — `fake_host.py` (a fake mod-host: concurrent
+    connections like mod-host) and `test_bridge.py`: run with
+    `LV2_PATH=/var/modep/lv2 ~/.local/share/mod-ui-env/bin/python -m unittest
+    discover -s tools/mod-ui/tests -v` (starts the bridge on an ephemeral
+    port against a temp PEDALS copy + fake host; nothing touches the system).
+- `tools/pedal-web/mod-ui` — the **fallback** web editor (stdlib Python,
+  keeps the `modep-mod-ui` unit's old ExecStart): used only when the
+  submodule/venv is unavailable (`start.sh` / `mod-ui-bridge.py --fallback`).
+  It edits the same `PEDALS/boards/*.json` + `switches.json`, regenerates
+  with `lv2-sets write`, and applies live edits to mod-host with
+  `tools/mod-ui/pedalplan.py` (planner from `gui/src/lv2/plan.rs`; edit-bus
+  audition on mixer input 9, selected route untouched).  Endpoints:
+  `/api/state`, `/api/board?name=`, `/api/save_board`, `/api/save_switches`,
+  `/api/set_param`, `/api/audition`, `/api/add_plugin`, `/api/remove_plugin`,
+  `/api/move_plugin`, `/api/delete_board`, `/api/volume`, `/api/live`.
+  `examples/mod-ui` (WEB) stops `mod-host`/`pd`, starts its own mod-host
+  (`-p 5555`, `LV2_PATH=/var/modep/lv2`, loads `PEDALS/Initialise` via
+  `cfgEffects --generated`), runs `tools/mod-ui/setup.sh` and restarts
+  `modep-mod-ui`; the GUI's Web overlay then shows `mod-host ON`, the
+  selected board and the 6 PEDALS boards (`gui/src/web_mode.rs` reads the
+  bridge state file `$MOD_UI_STATE_FILE` / `~/.cache/120pedal/mod-ui/state.json`
+  — `mod_ui_running`, `mod_host_running` (trusted over the process list when
+  the bridge is alive), `fallback` (FALLBACK pill), `open_board` as the loaded
+  board — and `PEDALS/boards/*.json`; `mod-ui` `.ttl` pedalboards only when
+  there are no JSON boards).  `avahi-daemon` was removed by the trim, so
+  `120pedal.local` does not resolve — use the IP (`hostname -I`, e.g.
+  `http://192.168.1.116/`).
+- `mod-host/src/socket.c` (submodule fork, modified) — **concurrent command
+  clients**: upstream accepts one client and serves it until disconnect, so
+  mod-ui's persistent connection blocked every other client (the GUI's
+  queries, the planner, the fallback editor) — 445 CLOSE-WAIT sockets and a
+  wedged mod-host were observed.  The patched `socket_run` serves all
+  accepted command connections with `select()` (responses go back to
+  `msg.sender_id` as before).  The feedback port (5556) accept stays
+  non-blocking.
 - `lv2-sets/` — CLI: `check`, `emit`, `write`, `import <ttl> [--name N]
   [--slot S]`, `emit-pedal-cfg`, `ls`.
 - `jack_midi` reads the slot named by `.state.selected` at start-up and
@@ -324,10 +417,17 @@ file current when behaviour changes.)
 
 ## Tests
 
-- `cd pedal_state && cargo test` (boards model, generator, ttl import)
+- `cd pedal_state && cargo test` (boards model, generator, ttl import;
+  `import_ttl_warns_about_parallel_pipes_and_state` is flaky — HashMap order)
 - `cd gui && cargo test` (plan, mod_host client with a fake host, EditorState
-  with fake host, editor geometry, editor flag)
-- `cd lv2-sets && cargo build && ./target/debug/lv2-sets --pedals-dir ../PEDALS check`
+  with fake host, editor geometry, editor flag, web_mode state file /
+  cmdline detection; the web_mode snapshot tests set `MOD_UI_STATE_FILE` /
+  `QZN3T_PEDALS_DIR` to temp paths via a test env lock)
+- `cd lv2-sets && cargo build --release && ./target/release/lv2-sets check`
 - `perl -c cfgEffects`
+- bridge: `LV2_PATH=/var/modep/lv2 ~/.local/share/mod-ui-env/bin/python -m
+  unittest discover -s tools/mod-ui/tests -v` (18 tests: planner, JSON <->
+  mod-ui mapping, live bridge over fake host + temp PEDALS)
+- `tools/mod-ui/setup.sh --check`
 - `pd` sanity of the mixer: `timeout 2 pd -noprefs -nogui -noaudio -stderr
   -path . -open qzn3t_mixer_8_1.pd` (no errors).

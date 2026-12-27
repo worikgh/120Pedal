@@ -1,0 +1,35 @@
+[Unit]
+Description=120Pedal web pedalboard editor (mod-ui bridged to PEDALS)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=puppy
+Group=audio
+WorkingDirectory=/home/puppy/120Pedal
+# PEDALS is the source of truth the bridge reads/writes; the mod-ui cache
+# (mirror bundles, keys, the state file the GUI Web overlay reads) is under
+# MOD_DATA_DIR (~/.cache/120pedal/mod-ui).
+Environment="QZN3T_PEDALS_DIR=/home/puppy/120Pedal/PEDALS"
+Environment="MOD_HOST_ADDR=127.0.0.1:5555"
+Environment="MOD_UI_PORT=80"
+Environment="MOD_DATA_DIR=/home/puppy/.cache/120pedal/mod-ui"
+Environment="MOD_UI_STATE_FILE=/home/puppy/.cache/120pedal/mod-ui/state.json"
+Environment="MOD_DEV_ENVIRONMENT=0"
+Environment="MOD_DEV_HOST=0"
+Environment="MOD_DEV_HMI=1"
+Environment="LV2_PATH=/var/modep/lv2"
+Environment="PYTHONUNBUFFERED=1"
+# Port 80 as user puppy: the wrapper sets `net.ipv4.ip_unprivileged_port_start`
+# with `sudo -n sysctl` when binding fails (sudoers already allows it for the
+# GUI's old editor); after that the unprivileged port start stays 80 until the
+# next reboot, so the wrapper re-applies it on every start.
+ExecStart=/home/puppy/120Pedal/tools/mod-ui/start.sh
+Restart=on-failure
+RestartSec=2
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -3,16 +3,23 @@
 //!
 //! Tapping **WEB** in the top-bar mode toggle runs the mode command with
 //! the argument `web` (see `gui/qzn3t_mod_ui.sh`): `examples/mod-ui` stops
-//! `mod-host`/`pd` and starts `modep-mod-ui`, which connects its own
-//! `mod-host` on port 5555.  `mod-ui` is edited from a browser on a phone or
-//! laptop; meanwhile the Pi's screen shows this full-screen overlay with the
-//! data a browser user is changing, polled from `/proc` + systemd,
-//! `mod-ui`'s pedalboards directory and `mod-host` itself:
+//! `mod-host`/`pd`, starts `mod-host` on port 5555 with the generated PEDALS
+//! files loaded (`cfgEffects --generated`) and restarts `modep-mod-ui`.  The
+//! real mod-ui (the `mod-ui/` git submodule) is served on port 80 by the
+//! bridge wrapper `tools/mod-ui/mod-ui-bridge.py`: its pedalboard storage and
+//! mod-host access are bridged onto the 120Pedal PEDALS JSON model
+//! (`PEDALS/boards/*.json` + `switches.json`), so the browser's mod-ui, the
+//! local editor (EDIT) and the main screen share the same boards.  When the
+//! submodule/venv is unavailable the fallback editor `tools/pedal-web/mod-ui`
+//! serves the same PEDALS files instead.  Meanwhile the Pi's screen shows
+//! this full-screen overlay with the data a browser user is changing, polled
+//! from `/proc` + systemd, the bridge state file, `PEDALS` and `mod-host`:
 //!
 //! - whether `mod-ui` and `mod-host` are running and the URL to open;
-//! - the pedalboard currently loaded in `mod-host` and its plugin chain
-//!   (from mod-ui's pedalboard `.ttl`, including `ingen:value` parameters);
-//! - every stored pedalboard (the browser's list), highlighting the loaded
+//! - the pedalboard currently open in mod-ui and its plugin chain (from
+//!   `PEDALS/boards/*.json`, or mod-ui's `.ttl` when there are no JSON
+//!   boards);
+//! - every stored pedalboard (the browser's list), highlighting the open
 //!   one;
 //! - at the bottom, a **LIVE** button to go back to the pedal (it asks the
 //!   mode toggle to run the mode command with `true`, which stops `mod-ui`
@@ -67,6 +74,9 @@ pub struct WebBoard {
 pub struct WebSnapshot {
     pub mod_ui_running: bool,
     pub mod_host_running: bool,
+    /// True when the stdlib fallback editor (tools/pedal-web/mod-ui) serves
+    /// the page instead of the bridged mod-ui
+    pub fallback: bool,
     /// Name of the loaded pedalboard (mod-host `pedalboard`/`preset`
     /// answer, or the most recently written board file)
     pub loaded_board: Option<String>,
@@ -84,6 +94,7 @@ impl WebSnapshot {
         Self {
             mod_ui_running: false,
             mod_host_running: false,
+            fallback: false,
             loaded_board: None,
             boards: Vec::new(),
             hostname: hostname(),
@@ -135,6 +146,32 @@ pub fn process_running(names: &[&str]) -> bool {
     false
 }
 
+/// True if `pid` is a process whose command line (argv, NUL separated)
+/// contains `needle` — e.g. `python3 … tools/pedal-web/mod-ui --port 80`.
+pub fn cmdline_contains(needle: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str() else { continue };
+        if !pid.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(Path::new("/proc").join(pid).join("cmdline")) else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        // argv elements are NUL separated; join with spaces and look for the
+        // marker on a word boundary
+        let joined = text.replace('\0', " ");
+        if joined.split_whitespace().any(|w| w == needle || w.ends_with(needle)) {
+            return true;
+        }
+    }
+    false
+}
+
 /// mod-ui's HTTP address: `$MOD_UI_URL` or `http://<hostname>/`
 pub fn web_url(hostname: &str) -> String {
     if let Ok(url) = std::env::var("MOD_UI_URL")
@@ -155,6 +192,77 @@ pub fn pedalboards_dir() -> PathBuf {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(MOD_UI_PEDALBOARDS_DIR))
+}
+
+/// The 120Pedal source of truth: `PEDALS/boards/*.json` + `switches.json`
+/// (the `pedal_state` format the local editor and the web editor share).
+/// The Web overlay shows the boards from here; mod-ui's `.ttl` pedalboards
+/// directory is only read when there are no JSON boards.
+pub fn pedal_state_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("QZN3T_PEDALS_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(d);
+    }
+    PathBuf::from("PEDALS")
+}
+
+/// Read `PEDALS/boards/*.json` into WebBoards (name, plugins with their
+/// parameter values, colour).  Mirrors `pedal_state::load_boards`.
+pub fn read_json_boards(dir: &Path) -> Vec<WebBoard> {
+    let mut boards = Vec::new();
+    let bdir = dir.join("boards");
+    let Ok(entries) = std::fs::read_dir(&bdir) else {
+        return boards;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+        let Some(name) = v.get("name").and_then(|n| n.as_str()).map(str::to_string) else { continue };
+        let mut plugins = Vec::new();
+        if let Some(arr) = v.get("plugins").and_then(|p| p.as_array()) {
+            for p in arr {
+                let Some(uri) = p.get("uri").and_then(|u| u.as_str()) else { continue };
+                let mut params = Vec::new();
+                if let Some(obj) = p.get("params").and_then(|x| x.as_object()) {
+                    for (k, val) in obj {
+                        let s = match val {
+                            serde_json::Value::Number(n) => n.to_string(),
+                            serde_json::Value::String(s) => s.clone(),
+                            _ => continue,
+                        };
+                        params.push((k.clone(), s));
+                    }
+                }
+                plugins.push(WebPlugin {
+                    uri: uri.to_string(),
+                    params,
+                    name: Some(crate::editor::short_uri_name(uri)),
+                });
+            }
+        }
+        boards.push(WebBoard { name, plugins, loaded: false });
+    }
+    boards.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    boards
+}
+
+/// The selected foot-switch's board from `PEDALS/.state` + `switches.json`
+/// (the board the live route plays — what "loaded" means for 120Pedal).
+pub fn selected_board_from_json(dir: &Path) -> Option<String> {
+    let st = std::fs::read_to_string(dir.join(".state")).ok()?;
+    let sv = serde_json::from_str::<serde_json::Value>(&st).ok()?;
+    let sel = sv.get("selected").and_then(|s| s.as_u64())?;
+    let sw = std::fs::read_to_string(dir.join("switches.json")).ok()?;
+    let swv = serde_json::from_str::<serde_json::Value>(&sw).ok()?;
+    for s in swv.get("slots").and_then(|s| s.as_array())? {
+        if s.get("slot").and_then(|x| x.as_u64()) == Some(sel) {
+            return s.get("board").and_then(|b| b.as_str()).map(str::to_string);
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -792,20 +900,126 @@ pub fn query_loaded_board(host_addr: &str) -> Option<String> {
     None
 }
 
+/// The mod-ui bridge's state file (`$MOD_UI_STATE_FILE`, default
+/// `~/.cache/120pedal/mod-ui/state.json`): written every second by
+/// tools/mod-ui/mod-ui-bridge.py (`{"mod_ui_running":true,"mod_host_running":
+/// true,"fallback":false,"open_board":"...","selected_board":"...",
+/// "boards":[...]}`), removed when the bridge stops.  A state file older
+/// than STALE_AFTER is ignored (a dead bridge left it behind).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ModUiState {
+    pub mod_ui_running: bool,
+    pub mod_host_running: bool,
+    /// True when the fallback editor (tools/pedal-web/mod-ui) serves the page
+    pub fallback: bool,
+    /// The PEDALS board open in mod-ui (the auditioned / edited board)
+    pub open_board: Option<String>,
+    /// The selected foot-switch's board (PEDALS `.state` + `switches.json`)
+    pub selected_board: Option<String>,
+    pub boards: Vec<String>,
+}
+
+/// Path of the bridge's state file
+pub fn mod_ui_state_path() -> PathBuf {
+    if let Some(p) = std::env::var_os("MOD_UI_STATE_FILE").filter(|v| !v.is_empty()) {
+        return PathBuf::from(p);
+    }
+    if let Some(dir) = std::env::var_os("MOD_DATA_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir).join("state.json");
+    }
+    let cache = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache"));
+    cache.join("120pedal").join("mod-ui").join("state.json")
+}
+
+/// Read the bridge state file; `None` when missing, unparsable or stale.
+pub fn read_mod_ui_state() -> Option<ModUiState> {
+    let path = mod_ui_state_path();
+    let text = std::fs::read_to_string(&path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let updated = v.get("updated").and_then(|x| x.as_f64()).unwrap_or(0.0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    if now - updated > STALE_AFTER.as_secs_f64() + 2.0 {
+        return None;
+    }
+    Some(ModUiState {
+        mod_ui_running: v.get("mod_ui_running").and_then(|x| x.as_bool()).unwrap_or(false),
+        mod_host_running: v.get("mod_host_running").and_then(|x| x.as_bool()).unwrap_or(false),
+        fallback: v.get("fallback").and_then(|x| x.as_bool()).unwrap_or(false),
+        open_board: v.get("open_board").and_then(|x| x.as_str()).map(str::to_string),
+        selected_board: v.get("selected_board").and_then(|x| x.as_str()).map(str::to_string),
+        boards: v
+            .get("boards")
+            .and_then(|x| x.as_array())
+            .map(|a| a.iter().filter_map(|b| b.as_str().map(str::to_string)).collect())
+            .unwrap_or_default(),
+    })
+}
+
 /// Take one snapshot of the Web-mode data (blocking; runs on the poll thread)
 pub fn take_snapshot(host_addr: &str, boards_dir: &Path) -> WebSnapshot {
-    // modep's mod-ui runs as a Python script (`/usr/share/mod-ui/mod-ui.py`)
-    // or as the `modep-mod-ui` systemd unit
-    let mod_ui_running = process_running(&["mod-ui", "mod-ui.py", "mod_ui", "modep_mod_ui"])
-        || unit_active("modep-mod-ui");
-    let mod_host_running = process_running(&["mod-host"]);
-    let mut boards = read_pedalboard_dir(boards_dir);
-    let loaded = if mod_host_running {
+    // The web editor runs as `modep-mod-ui.service`: the real mod-ui (the
+    // `mod-ui/` submodule) through the bridge wrapper `tools/mod-ui/
+    // mod-ui-bridge.py` (it renames its process to `mod-ui` via
+    // set_process_name, like the stock mod-ui did), or — when the submodule /
+    // venv is unavailable — the stdlib-Python fallback `tools/pedal-web/
+    // mod-ui` (`python3 … --port 80`).  Check the unit's
+    // `/run/systemd/units/invocation:modep-mod-ui.service`, the bridge's
+    // state file (`$MOD_UI_STATE_FILE`, ~/.cache/120pedal/mod-ui/state.json)
+    // and the process names / command lines (so it is shown ON even if
+    // started by hand for a test).
+    let state = read_mod_ui_state();
+    let mod_ui_running = state.as_ref().is_some_and(|s| s.mod_ui_running)
+        || unit_active("modep-mod-ui")
+        || process_running(&["mod-ui", "mod-ui.py", "mod_ui", "modep_mod_ui"])
+        || process_running(&["120pedal-mod-ui"])
+        || cmdline_contains("tools/mod-ui/mod-ui-bridge.py")
+        || cmdline_contains("tools/pedal-web/mod-ui")
+        || cmdline_contains("tools/mod-ui/start.sh");
+    // mod-host: a live `mod-host` process, or the bridge's state file (which
+    // is written every second by the editor that talks to it) — when the
+    // bridge is alive its view is the authoritative one
+    let mod_host_running = match state.as_ref() {
+        Some(s) if s.mod_ui_running => s.mod_host_running,
+        _ => process_running(&["mod-host"]),
+    };
+    // 120Pedal keeps its boards in PEDALS/boards/*.json (the same files the
+    // local editor, the web editor and the generator use); mod-ui's `.ttl`
+    // pedalboards directory is the fallback when there are no JSON boards.
+    let json_dir = pedal_state_dir();
+    let mut boards = read_json_boards(&json_dir);
+    let from_json = !boards.is_empty();
+    if !from_json {
+        boards = read_pedalboard_dir(boards_dir);
+    }
+    // The bridge (or the fallback editor) writes the board open in the
+    // editor and the selected switch's board to its state file; only ask
+    // mod-host (`pedalboard`/`preset`) when that is not available: mod-host
+    // does not answer those and each would block the poll for 2 s.
+    let mut loaded = if let Some(open) = state.as_ref().and_then(|s| s.open_board.clone()) {
+        Some(open)
+    } else if let Some(sel) = state.as_ref().and_then(|s| s.selected_board.clone()) {
+        Some(sel)
+    } else if mod_host_running && !from_json {
         query_loaded_board(host_addr)
     } else {
         None
     };
+    if from_json && loaded.is_none() {
+        // no state file: the selected switch's board
+        loaded = selected_board_from_json(&json_dir);
+    }
     let loaded = loaded.or_else(|| {
+        if from_json {
+            // JSON boards have no mod-ui `.ttl` files to look at; nothing
+            // else to guess from
+            return None;
+        }
         // No `pedalboard` answer: mod-ui writes the active board's `.ttl` on
         // every change, so the most recently modified board is the one in
         // use.
@@ -835,6 +1049,7 @@ pub fn take_snapshot(host_addr: &str, boards_dir: &Path) -> WebSnapshot {
     WebSnapshot {
         mod_ui_running,
         mod_host_running,
+        fallback: state.as_ref().is_some_and(|s| s.fallback),
         loaded_board: loaded,
         boards,
         hostname: hostname(),
@@ -1009,7 +1224,7 @@ impl Widget for WebOverlay {
         let inner = top.inset_xy(theme.pad(), theme.gap());
         let (title, rest) = inner.split_left(inner.w * 0.30);
         canvas.text(
-            "WEB EDIT (mod-ui)",
+            if snap.fallback { "WEB EDIT (fallback)" } else { "WEB EDIT (mod-ui)" },
             title,
             FONT_SANS_BOLD,
             theme.font_heading(),
@@ -1035,6 +1250,9 @@ impl Widget for WebOverlay {
             if snap.mod_ui_running { GOOD } else { RECESSED },
             snap.mod_ui_running,
         ));
+        if snap.fallback && snap.mod_ui_running {
+            pills.push(("FALLBACK".to_string(), WARN, false));
+        }
         for (label, bg, bright) in pills {
             let w = theme.px(118.0);
             let r = RectF::new(x - w, inner.center_y() - pill_h / 2.0, w, pill_h);
@@ -1144,7 +1362,7 @@ impl Widget for WebOverlay {
         }
         if loaded_plugins.is_empty() {
             canvas.text(
-                "The pedalboard loaded in mod-host is shown here.\nOpen mod-ui in a browser to edit it.",
+                "The pedalboard loaded in mod-host is shown here.\nOpen the web editor in a browser to edit it.",
                 RectF::new(lrest.x, lrest.y + theme.px(8.0), lrest.w, theme.px(80.0)),
                 FONT_SANS,
                 theme.font_body(),
@@ -1281,7 +1499,7 @@ impl Widget for WebOverlay {
             footer.h,
         );
         canvas.text(
-            "Tap LIVE to stop mod-ui and return to the pedals.  Changes made in the browser are saved to mod-ui's pedalboards.",
+            "Tap LIVE to stop the web editor and return to the pedals.  Changes made in the browser are saved to PEDALS.",
             hint,
             FONT_SANS,
             theme.font_body(),
@@ -1434,10 +1652,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Serialise the tests that steer the process environment (the state
+    /// file / PEDALS lookups): without it the snapshot tests would see the
+    /// live system's state file and PEDALS directory.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct TestEnv {
+        _guard: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl TestEnv {
+        /// Point the state-file and PEDALS lookups at temp paths: `state`
+        /// None = no state file (missing), Some(text) = that JSON.
+        fn new(name: &str, state: Option<&str>, pedals: Option<&Path>) -> (Self, PathBuf) {
+            let guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let dir = std::env::temp_dir().join(format!("qzn3t-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let state_path = dir.join("state.json");
+            if let Some(text) = state {
+                std::fs::write(&state_path, text).unwrap();
+            }
+            // SAFETY: serialised by ENV_LOCK
+            unsafe {
+                std::env::set_var("MOD_UI_STATE_FILE", &state_path);
+                if let Some(p) = pedals {
+                    std::env::set_var("QZN3T_PEDALS_DIR", p);
+                } else {
+                    std::env::set_var("QZN3T_PEDALS_DIR", dir.join("no-pedals"));
+                }
+            }
+            (Self { _guard: guard }, dir)
+        }
+    }
+
+    impl Drop for TestEnv {
+        fn drop(&mut self) {
+            // SAFETY: serialised by ENV_LOCK (held until after this)
+            unsafe {
+                std::env::remove_var("MOD_UI_STATE_FILE");
+                std::env::remove_var("QZN3T_PEDALS_DIR");
+            }
+        }
+    }
+
     #[test]
     fn snapshot_uses_the_mod_pedalboard_folder() {
-        let dir = std::env::temp_dir().join(format!("qzn3t-websnap-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let (_env, dir) = TestEnv::new("websnap", None, None);
         let folder = dir.join("My Board.pedalboard");
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("My Board.ttl"), MOD_TTL).unwrap();
@@ -1449,5 +1710,91 @@ mod tests {
         assert_eq!(snap.boards[0].plugins.len(), 2);
         assert!(!snap.stale());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_json_boards_and_selected_from_pedals() {
+        let dir = std::env::temp_dir().join(format!("qzn3t-jsonweb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("boards")).unwrap();
+        std::fs::write(dir.join("boards/Overdrive.json"), r#"{"version":1,"name":"Overdrive","plugins":[{"uri":"http://x/amp","params":{"DRIVE":0.5}}]}"#).unwrap();
+        std::fs::write(dir.join("switches.json"), r#"{"version":1,"slots":[{"slot":1,"board":"Overdrive"}]}"#).unwrap();
+        std::fs::write(dir.join(".state"), r#"{"selected":1}"#).unwrap();
+        let boards = read_json_boards(&dir);
+        assert_eq!(boards.len(), 1);
+        assert_eq!(boards[0].name, "Overdrive");
+        assert_eq!(boards[0].plugins[0].uri, "http://x/amp");
+        assert_eq!(boards[0].plugins[0].params, vec![("DRIVE".to_string(), "0.5".to_string())]);
+        assert_eq!(selected_board_from_json(&dir).as_deref(), Some("Overdrive"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_reads_the_bridge_state_and_pedals_json() {
+        let ped = std::env::temp_dir().join(format!("qzn3t-webstate-pedals-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ped);
+        std::fs::create_dir_all(ped.join("boards")).unwrap();
+        std::fs::write(ped.join("boards/Overdrive.json"), r##"{"version":1,"name":"Overdrive","colour":"#e55353","plugins":[{"uri":"http://x/amp","params":{"DRIVE":0.5}}]}"##).unwrap();
+        std::fs::write(ped.join("boards/Fuzz.json"), r#"{"version":1,"name":"Fuzz","plugins":[{"uri":"http://x/fuzz","params":{}}]}"#).unwrap();
+        std::fs::write(ped.join("switches.json"), r#"{"version":1,"slots":[{"slot":1,"board":"Overdrive"}]}"#).unwrap();
+        std::fs::write(ped.join(".state"), r#"{"selected":1}"#).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        let text = format!(
+            r#"{{"pid":1,"updated":{now},"mod_ui_running":true,"mod_host_running":false,"fallback":false,"open_board":"Fuzz","selected_board":"Overdrive","boards":["Fuzz","Overdrive"]}}"#
+        );
+        let (_env, _dir) = TestEnv::new("webstate", Some(&text), Some(&ped));
+        let snap = take_snapshot("127.0.0.1:1", &std::env::temp_dir());
+        assert!(snap.mod_ui_running);
+        // the state file's view overrides the process list (mod-host stopped)
+        assert!(!snap.mod_host_running);
+        assert!(!snap.fallback);
+        assert_eq!(snap.loaded_board.as_deref(), Some("Fuzz"));
+        assert_eq!(snap.boards.len(), 2);
+        let fuzz = snap.boards.iter().find(|b| b.name == "Fuzz").unwrap();
+        assert!(fuzz.loaded, "the board open in mod-ui is the loaded one");
+        let od = snap.boards.iter().find(|b| b.name == "Overdrive").unwrap();
+        assert!(!od.loaded);
+        assert_eq!(od.plugins[0].uri, "http://x/amp");
+        let _ = std::fs::remove_dir_all(&ped);
+    }
+
+    #[test]
+    fn reads_the_bridge_state_file() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        let text = format!(
+            r#"{{"pid":1,"updated":{now},"mod_ui_running":true,"mod_host_running":true,"fallback":false,"open_board":"Overdrive","selected_board":"Overdrive Delay","boards":["Overdrive","Overdrive Delay"]}}"#
+        );
+        let (_env, dir) = TestEnv::new("bridge-state", Some(&text), None);
+        let path = mod_ui_state_path();
+        let st = read_mod_ui_state().expect("state file read");
+        assert!(st.mod_ui_running && st.mod_host_running && !st.fallback);
+        assert_eq!(st.open_board.as_deref(), Some("Overdrive"));
+        assert_eq!(st.selected_board.as_deref(), Some("Overdrive Delay"));
+        assert_eq!(st.boards, vec!["Overdrive".to_string(), "Overdrive Delay".to_string()]);
+        // stale file: ignored
+        std::fs::write(&path, r#"{"updated":1,"mod_ui_running":true}"#).unwrap();
+        assert!(read_mod_ui_state().is_none());
+        // gone: None
+        std::fs::remove_file(&path).unwrap();
+        assert!(read_mod_ui_state().is_none());
+        drop(_env);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cmdline_contains_matches_the_bridge_wrapper() {
+        // our own command line contains this test binary's path, not the
+        // wrapper; a path that cannot appear in any argv must be false
+        assert!(!cmdline_contains("tools/mod-ui/mod-ui-bridge.py-does-not-exist"));
+        // and the test binary's own path (argv[0] of this process) is found
+        let exe = std::env::current_exe().unwrap();
+        let name = exe.file_name().unwrap().to_str().unwrap().to_string();
+        assert!(cmdline_contains(&name), "own argv[0] {} not found", name);
     }
 }

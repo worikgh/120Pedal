@@ -649,6 +649,7 @@ mod tests {
             plugins,
             pipes: Vec::new(),
             volume: None,
+            extras: Default::default(),
         }
     }
     fn assignment(n: usize, assigned: &[(u8, Option<&str>)]) -> SwitchAssignment {

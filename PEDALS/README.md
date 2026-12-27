@@ -40,3 +40,12 @@ those and can be regenerated with `lv2-sets write`:
 - `lv2-sets import <board.ttl> [--name N] [--slot S]` imports a mod-ui board;
   `lv2-sets check` validates the files; `lv2-sets emit` prints the generated
   files; `lv2-sets emit-pedal-cfg` prints a matching pedal.cfg.
+- WEB mode (the real mod-ui in the browser, bridged by
+  `tools/mod-ui/mod-ui-bridge.py`) edits these same files: opening a board
+  puts it on the edit bus (mixer input 9; an unassigned board is
+  instantiated privately and released when another board is opened), plugin
+  parameters/bypass and canvas positions are written to the board JSON
+  (`params`; additive `layout: [[x, y], ...]` and `size: {"w", "h"}` which
+  the local editor keeps but ignores), Save writes the JSON and re-runs
+  `lv2-sets write`, and the board's snapshots/addressings stay in mod-ui's
+  mirror cache (`~/.cache/120pedal/mod-ui/pedalboards/`), not here.

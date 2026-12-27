@@ -111,6 +111,16 @@ mod-ui"; it becomes an overlay of the same running app. `qzn3t_mod_ui.sh`
 stays as a fallback/advanced entry until the editor has passed a manual test
 pass, and is what "Open mod-ui" in the editor could still call.
 
+**Update Dec 27 2026 — mod-ui is back as WEB mode, bridged to PEDALS.** EDIT
+is the local editor as designed (D1 unchanged), and the real mod-ui (the
+`mod-ui/` git submodule, `worikgh/mod-ui` @ `4ee3723`) serves WEB mode through
+`tools/mod-ui/mod-ui-bridge.py`: its storage and mod-host access are bridged
+onto the same `PEDALS/boards/*.json` + `switches.json` model with the planner
+of `gui/src/lv2/plan.rs` (the Python port in `tools/mod-ui/pedalplan.py`),
+so EDIT, WEB, the main screen and the generator share one source of truth.
+`tools/pedal-web/mod-ui` remains the fallback editor.  See
+`plans/mod-ui-submodule-plan.md`.
+
 ### D2. Plugin catalogue from lilv, bridged to Rust
 
 Listing plugins and port metadata properly means LV2 discovery (lilv):
@@ -364,7 +374,7 @@ toast on failure, and a global "Preparing…" state if the host is restarted.
 | 1 | Board model + switch assignment, import/export, generator that reproduces today's files | 3–4 days |
 | 2 | Editor UI: Pedals/Boards screens, Browse, Controls (parameter edit on a running host) | 3–4 days |
 | 3 | Live structure edits: add/replace/remove/reorder transactions, edit-bus audition, board create/delete, switch assignment, undo | 4–5 days |
-| 4 | Retire mod-ui from the flow, docs, Pi test pass | 1–2 days |
+| 4 | Retire mod-ui from the flow, docs, Pi test pass — *revised Dec 27 2026: the real mod-ui is back as WEB mode, bridged to PEDALS (`plans/mod-ui-submodule-plan.md`), with the fallback editor `tools/pedal-web/mod-ui`* | 1–2 days |
 
 ### Phase 0 — Talk to the host and list the plugins
 

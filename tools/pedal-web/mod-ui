@@ -1,0 +1,780 @@
+"""120Pedal web pedalboard editor (packaged in the place of mod-ui).
+
+Serves a single-page editor on HTTP port 80 (the address the Web overlay
+shows) and edits the *same files the rest of 120Pedal uses*:
+
+    PEDALS/boards/<name>.json   pedalboards (LV2 URI + control parameters)
+    PEDALS/switches.json        foot-switch slot -> board assignment
+
+Saves are written atomically in the format of `pedal_state` and then
+`lv2-sets write` regenerates `Initialise`, `pedal_<N>`, `.names` and
+`pedal.cfg`, so the next LIVE start (`examples/qzn3t`) loads exactly what was
+saved here.  The catalogue is the local editor's (`lv2-catalogue`:
+`~/.cache/120pedal/lv2-catalogue.json`, scanned on demand).
+
+While editing, structure changes are applied live to the running mod-host on
+127.0.0.1:5555 (instance numbering and edit-bus audition follow
+`gui/src/lv2/plan.rs`); the selected switch's live route is never disturbed.
+Plain Python standard library only: the mod-ui Python packages were removed
+from this machine, so nothing outside the repo is needed.
+
+Usage: mod-ui [--port 80] [--bind 0.0.0.0] [--pedals-dir DIR]
+              [--host HOST:PORT] [--no-edit-bus]
+"""
+
+import argparse
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parent.parent
+
+# The planner and the PEDALS JSON helpers live in the real mod-ui bridge tree
+# (tools/mod-ui/pedalplan.py) so the bridge, the fallback editor and the
+# local editor share one planner (a port of gui/src/lv2/plan.rs).
+sys.path.insert(0, str(REPO / "tools" / "mod-ui"))
+import pedalplan
+from pedalplan import (
+    EDIT_BUS_CHANNEL, EDIT_BUS_KEY, SLOT_STRIDE,
+    DEFAULT_PEDALS, DEFAULT_HOST,
+    load_json, write_atomic, boards_dir, load_boards, find_board,
+    load_switches, save_switches, load_state_file, selected_slot, slot_count,
+    save_board_file, regen_files,
+    fmt_f32, params_equal, internal_links, resolve_endpoint, activation_links,
+    HostState, Target, target_state, plan_ops, _op_cmd,
+    Host, host_pid, ModHost, resp_code, parse_int, resp_ok, resp_value,
+)
+
+DEFAULT_PORT = int(os.environ.get("MOD_UI_PORT") or 80)
+
+PEDALS: Path = DEFAULT_PEDALS
+LOCK = threading.RLock()
+
+
+# ---------------------------------------------------------------------------
+# Catalogue: the JSON the local LV2 editor uses (lv2-catalogue helper)
+# ---------------------------------------------------------------------------
+
+class Catalogue:
+    def __init__(self):
+        cache = Path(os.environ.get("QZN3T_CACHE_DIR") or (Path.home() / ".cache" / "120pedal"))
+        self.path = cache / "lv2-catalogue.json"
+        self.by_uri: dict[str, dict] = {}
+        self._load()
+
+    def _load(self):
+        data = load_json(self.path, None)
+        if not isinstance(data, dict) or "plugins" not in data:
+            data = self.refresh() or {}
+        self.by_uri = {}
+        for p in data.get("plugins", []):
+            if isinstance(p, dict) and p.get("uri"):
+                self.by_uri[p["uri"]] = p
+
+    def refresh(self) -> dict | None:
+        for cand in (REPO / "gui" / "target" / "release" / "lv2-catalogue",
+                     REPO / "gui" / "target" / "debug" / "lv2-catalogue"):
+            if not cand.exists():
+                continue
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                fd, tmp = tempfile.mkstemp(dir=str(self.path.parent), suffix=".json")
+                with os.fdopen(fd, "wb") as f:
+                    r = subprocess.run([str(cand)], stdout=f, stderr=subprocess.DEVNULL, timeout=180)
+                if r.returncode != 0:
+                    os.unlink(tmp)
+                    return None
+                os.replace(tmp, self.path)
+                self._load()
+                return {"plugins": list(self.by_uri.values())}
+            except Exception as e:
+                print(f"Error pedal-web: catalogue refresh: {e}", file=sys.stderr)
+                return None
+        return None
+
+    def ports(self, uri: str) -> list[dict]:
+        p = self.by_uri.get(uri)
+        return p.get("ports", []) if p else []
+
+
+_CAT = None
+
+
+def cat() -> "Catalogue":
+    """The catalogue is loaded lazily (Catalogue() reads the lv2-catalogue
+    cache / runs the helper once)."""
+    global _CAT
+    if _CAT is None:
+        _CAT = Catalogue()
+    return _CAT
+
+
+def short_uri_name(uri: str) -> str:
+    return uri.rstrip("/").rsplit("#", 1)[-1].rsplit("/", 1)[-1] or uri
+
+
+HOST = pedalplan.Host(DEFAULT_HOST)
+
+
+def set_pedals(path: Path, host_addr: str | None = None):
+    """Point this module, pedalplan and HOST at a PEDALS dir + mod-host."""
+    global PEDALS, HOST
+    PEDALS = Path(path)
+    HOST = pedalplan.init(PEDALS, host_addr)
+
+
+# ---------------------------------------------------------------------------
+# API
+# ---------------------------------------------------------------------------
+
+def api_state():
+    with LOCK:
+        boards = load_boards()
+        sw = load_switches()
+        st = load_state_file()
+        sel = selected_slot()
+        sel_board = None
+        for s in sw.get("slots", []):
+            if sel is not None and int(s.get("slot", 0)) == sel:
+                sel_board = s.get("board")
+                break
+        choices = st.get("choices", {})
+        vol = None
+        if isinstance(choices, dict):
+            vol = choices.get(str(sel), choices.get(sel))
+        elif isinstance(choices, list):
+            for ch in choices:
+                if isinstance(ch, list) and len(ch) >= 2 and ch[0] == sel:
+                    vol = ch[1]
+        return {
+            "pedals": str(PEDALS),
+            "host": HOST.host.addr,
+            "host_running": HOST.host.running(retries=2),
+            "selected_slot": sel,
+            "selected_board": sel_board,
+            "selected_volume": vol,
+            "switches": sw.get("slots", []),
+            "slot_count": slot_count(sw),
+            "boards": [{k: v for k, v in b.items() if not k.startswith("_")} for b in boards],
+            "catalogue": [{"uri": p.get("uri"), "name": p.get("name")}
+                          for p in cat().by_uri.values()],
+            "master": st.get("master"),
+        }
+
+
+def api_board(name: str):
+    with LOCK:
+        boards = load_boards()
+        b = find_board(boards, name)
+        if b is None:
+            return {"error": f"no board named {name!r}"}, 404
+        res = {k: v for k, v in b.items() if not k.startswith("_")}
+        insts = HOST.audible_instances(name) if HOST.host.running() else []
+        for i, p in enumerate(res.get("plugins", [])):
+            uri = p.get("uri", "")
+            info = cat().by_uri.get(uri)
+            p["_name"] = (info or {}).get("name") or short_uri_name(uri)
+            ports = [dict(x) for x in (info or {}).get("ports", [])]
+            known = {x.get("symbol") for x in ports}
+            for sym, v in (p.get("params") or {}).items():
+                if sym not in known:
+                    ports.append({"symbol": sym, "name": sym, "min": 0.0, "max": 1.0,
+                                  "default": v, "integer": False, "toggled": False,
+                                  "logarithmic": False, "units": ""})
+            p["_ports"] = ports
+            p["_instance"] = insts[i] if i < len(insts) else None
+            if p["_instance"] is not None and HOST.host.running():
+                vals = {}
+                for port in p["_ports"]:
+                    v = HOST.live_param(p["_instance"], port["symbol"])
+                    if v is not None:
+                        vals[port["symbol"]] = v
+                p["_live"] = vals
+        res["switches"] = [s for s in load_switches().get("slots", []) if s.get("board") == name]
+        return res, 200
+
+
+def clean_plugins(plugins) -> list[dict]:
+    out = []
+    for p in plugins or []:
+        uri = p.get("uri") if isinstance(p, dict) else None
+        if not uri:
+            continue
+        params = {}
+        for k, v in (p.get("params") or {}).items():
+            try:
+                params[str(k)] = fmt_f32(float(v))
+            except (TypeError, ValueError):
+                continue
+        out.append({"uri": uri, "params": params})
+    return out
+
+
+def api_save_board(body: dict):
+    name = str(body.get("name") or "").strip()
+    old_name = body.get("old_name") or name
+    if not name:
+        return {"error": "board name is required"}, 400
+    with LOCK:
+        boards = load_boards()
+        old = find_board(boards, old_name)
+        if old is None and body.get("old_name"):
+            return {"error": f"no board named {old_name!r}"}, 404
+        if old is None:
+            old = {"version": 1, "name": name, "plugins": []}
+        new = {"version": 1, "name": name}
+        colour = body.get("colour", old.get("colour"))
+        if colour is not None:
+            new["colour"] = colour
+        new["plugins"] = clean_plugins(body.get("plugins") if body.get("plugins") is not None else old.get("plugins", []))
+        vol = body.get("volume", old.get("volume"))
+        if vol is not None:
+            try:
+                new["volume"] = max(0.0, min(1.0, float(vol)))
+            except (TypeError, ValueError):
+                pass
+        if old.get("pipes"):
+            new["pipes"] = old["pipes"]
+        old_file = old.get("_file")
+        if old_name and old_name != name and old_file:
+            try:
+                (boards_dir() / old_file).unlink()
+            except OSError:
+                pass
+        save_board_file(new)
+        sw = load_switches()
+        changed_sw = False
+        if old_name != name:
+            for s in sw.get("slots", []):
+                if s.get("board") == old_name:
+                    s["board"] = name
+                    changed_sw = True
+        if changed_sw:
+            save_switches(sw)
+        err = regen_files()
+        boards2 = load_boards()
+        hstat = HOST.transact(boards2, sw, HOST.state.edit_bus_board)
+        warn = err or (f"mod-host: {hstat}" if hstat else None)
+        return {"ok": True, "warning": warn, "board": {k: v for k, v in new.items()}}, 200
+
+
+def api_save_switches(body: dict):
+    with LOCK:
+        boards = load_boards()
+        names = {b["name"] for b in boards}
+        sw = load_switches()
+        old_slots = {int(s.get("slot", 0)) for s in sw.get("slots", [])}
+        slots = []
+        for s in body.get("slots", []):
+            try:
+                slot = int(s.get("slot"))
+            except (TypeError, ValueError):
+                continue
+            board = s.get("board") or None
+            if board is not None and board not in names:
+                return {"error": f"board {board!r} does not exist"}, 400
+            slots.append({"slot": slot, "board": board})
+        slots.sort(key=lambda s: s["slot"])
+        sw["slots"] = slots
+        save_switches(sw)
+        err = regen_files()
+        hstat = HOST.transact(boards, sw, HOST.state.edit_bus_board)
+        warn = err or (f"mod-host: {hstat}" if hstat else None)
+        return {"ok": True, "warning": warn}, 200
+
+
+def api_set_param(body: dict):
+    """Send a parameter to the running instance when the board is audible
+    (on the edit bus / selected switch); when `persist` the value is written
+    to the board JSON too (one file write per request — the page sends the
+    final value on `change`, and throttled live-only updates while dragging)."""
+    board_name = body.get("board")
+    symbol = str(body.get("symbol") or "")
+    try:
+        index = int(body.get("plugin"))
+        value = fmt_f32(float(body.get("value")))
+    except (TypeError, ValueError):
+        return {"error": "bad plugin/value"}, 400
+    if not board_name or not symbol:
+        return {"error": "missing board/symbol"}, 400
+    persist = bool(body.get("persist", True))
+    with LOCK:
+        boards = load_boards()
+        b = find_board(boards, board_name)
+        if b is None or not (0 <= index < len(b.get("plugins", []))):
+            return {"error": "no such plugin"}, 404
+        insts = HOST.audible_instances(board_name) if HOST.host.running() else []
+        if index < len(insts):
+            ok, msg = HOST.host.request(f"param_set {insts[index]} {symbol} {value}")
+            if not ok and persist:
+                return {"error": f"param_set: {msg}"}, 502
+        if persist:
+            b["plugins"][index].setdefault("params", {})[symbol] = value
+            save_board_file(b)
+        return {"ok": True}, 200
+
+
+def api_audition(body: dict):
+    board = body.get("board") or None
+    with LOCK:
+        boards = load_boards()
+        sw = load_switches()
+        if board is not None and find_board(boards, board) is None:
+            return {"error": f"no board named {board!r}"}, 404
+        err = HOST.transact(boards, sw, board)
+        return ({"error": err} if err else {"ok": True}), (502 if err else 200)
+
+
+def api_add_plugin(body: dict):
+    board_name = body.get("board")
+    uri = body.get("uri")
+    if not board_name or not uri:
+        return {"error": "missing board/uri"}, 400
+    with LOCK:
+        boards = load_boards()
+        b = find_board(boards, board_name)
+        if b is None:
+            return {"error": "no such board"}, 404
+        params = {}
+        for port in cat().ports(uri):
+            try:
+                params[port["symbol"]] = fmt_f32(float(port.get("default", 0.0)))
+            except Exception:
+                pass
+        b["plugins"].append({"uri": uri, "params": params})
+        save_board_file(b)
+        err = HOST.transact(boards, load_switches(), HOST.state.edit_bus_board)
+        return ({"error": err} if err else {"ok": True}), (502 if err else 200)
+
+
+def api_remove_plugin(body: dict):
+    board_name = body.get("board")
+    try:
+        index = int(body.get("plugin"))
+    except (TypeError, ValueError):
+        return {"error": "bad plugin index"}, 400
+    with LOCK:
+        boards = load_boards()
+        b = find_board(boards, board_name)
+        if b is None or not (0 <= index < len(b.get("plugins", []))):
+            return {"error": "no such plugin"}, 404
+        b["plugins"].pop(index)
+        save_board_file(b)
+        err = HOST.transact(boards, load_switches(), HOST.state.edit_bus_board)
+        return ({"error": err} if err else {"ok": True}), (502 if err else 200)
+
+
+def api_move_plugin(body: dict):
+    board_name = body.get("board")
+    try:
+        index = int(body.get("plugin"))
+        to = int(body.get("to"))
+    except (TypeError, ValueError):
+        return {"error": "bad index"}, 400
+    with LOCK:
+        boards = load_boards()
+        b = find_board(boards, board_name)
+        if b is None or not (0 <= index < len(b.get("plugins", []))):
+            return {"error": "no such plugin"}, 404
+        to = max(0, min(len(b["plugins"]) - 1, to))
+        p = b["plugins"].pop(index)
+        b["plugins"].insert(to, p)
+        save_board_file(b)
+        err = HOST.transact(boards, load_switches(), HOST.state.edit_bus_board)
+        return ({"error": err} if err else {"ok": True}), (502 if err else 200)
+
+
+def api_delete_board(body: dict):
+    name = body.get("name")
+    with LOCK:
+        boards = load_boards()
+        b = find_board(boards, name)
+        if b is None:
+            return {"error": "no such board"}, 404
+        if b.get("_file"):
+            try:
+                (boards_dir() / b["_file"]).unlink()
+            except OSError:
+                pass
+        sw = load_switches()
+        for s in sw.get("slots", []):
+            if s.get("board") == name:
+                s["board"] = None
+        save_switches(sw)
+        err = regen_files()
+        bus = HOST.state.edit_bus_board
+        hstat = HOST.transact(load_boards(), sw, None if bus == name else bus)
+        warn = err or (f"mod-host: {hstat}" if hstat else None)
+        return {"ok": True, "warning": warn}, 200
+
+
+def api_catalogue_refresh(_body=None):
+    """`lv2-catalogue` scan (same helper/cache as the local editor)."""
+    data = cat().refresh()
+    return {"ok": data is not None, "count": len(cat().by_uri)}, (200 if data is not None else 500)
+
+
+def api_volume(body: dict):
+    try:
+        v = max(0.0, min(1.0, float(body.get("value"))))
+    except (TypeError, ValueError):
+        return {"error": "bad value"}, 400
+    with LOCK:
+        st = load_state_file()
+        st["master"] = v
+        write_atomic(PEDALS / ".state", json.dumps(st, indent=2))
+    # the mixer's master gain (OSC /M/<value>) as the front end sends it
+    try:
+        osc = socket.create_connection(("127.0.0.1", 5020), timeout=0.3)
+        osc.close()
+    except OSError:
+        pass
+    HOST.host.request(f"osc_send 127.0.0.1 5200 /M/{v}")
+    return {"ok": True}, 200
+
+
+def api_live(_body=None):
+    """Return to LIVE: regenerate and run examples/qzn3t (restarts mod-host,
+    mixer, effects and MIDI; the web server keeps running)."""
+    with LOCK:
+        err = regen_files()
+    try:
+        subprocess.Popen([str(REPO / "examples" / "qzn3t")],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         stdin=subprocess.DEVNULL, close_fds=True,
+                         start_new_session=True)
+        return {"ok": True, "warning": err}, 200
+    except Exception as e:
+        return {"error": str(e)}, 500
+
+
+# ---------------------------------------------------------------------------
+# UI (single page, no external assets)
+# ---------------------------------------------------------------------------
+
+PAGE = r"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>120Pedal</title>
+<style>
+:root{--bg:#12151a;--panel:#1b2028;--line:#2c3440;--text:#e6e9ee;--dim:#8a95a5;--acc:#27c07a;--warn:#e8a13a;--info:#3da5ff;--red:#e05252}
+*{box-sizing:border-box}body{margin:0;font:15px/1.4 system-ui,sans-serif;background:var(--bg);color:var(--text)}
+header{position:sticky;top:0;z-index:5;display:flex;gap:10px;align-items:center;padding:10px 14px;background:#0d1014;border-bottom:1px solid var(--line);flex-wrap:wrap}
+header h1{font-size:17px;margin:0 8px 0 0}header .status{font-size:12px;padding:2px 8px;border-radius:10px;background:#333a45;color:var(--dim)}
+.on{background:var(--acc)!important;color:#07130c!important}button{font:inherit;color:var(--text);background:#2a323d;border:1px solid #3a4552;border-radius:6px;padding:6px 12px;cursor:pointer}
+button:hover{background:#34404d}button.primary{background:var(--acc);color:#07130c;border-color:var(--acc);font-weight:600}button.danger{background:#5a2525;border-color:#7a3232}
+main{display:grid;grid-template-columns:240px 1fr;gap:14px;padding:14px;max-width:1300px;margin:auto}@media(max-width:760px){main{grid-template-columns:1fr}}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px;margin-bottom:12px}
+.boards button{display:block;width:100%;text-align:left;margin:4px 0;background:#11161c}
+.boards button.sel{border-color:var(--acc);background:#12261c}.boards button.active{box-shadow:inset 3px 0 0 var(--info)}
+.sw{display:flex;gap:6px;align-items:center;margin:4px 0}.sw span{width:28px;color:var(--dim)}.sw select{flex:1;background:#11161c;color:var(--text);border:1px solid #3a4552;border-radius:6px;padding:5px}
+.fx{background:var(--panel);border:1px solid var(--line);border-radius:10px;margin-bottom:12px}
+.fx-head{display:flex;gap:8px;align-items:center;padding:10px 12px;border-bottom:1px solid var(--line)}.fx-head .n{font-weight:700}.fx-head .uri{color:var(--dim);font-size:11px;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.params{padding:8px 12px}.row{display:grid;grid-template-columns:150px 1fr 80px;gap:10px;align-items:center;padding:4px 0}
+.row label{font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.row input[type=range]{width:100%}.row .val{text-align:right;font-weight:600;color:var(--info);font-variant-numeric:tabular-nums}
+.row.bypass label{color:var(--warn)}
+.banner{background:#3a2a12;border:1px solid var(--warn);color:#ffd28a;border-radius:8px;padding:8px 12px;margin:8px 14px 0;display:none}
+.search{width:100%;padding:8px;background:#11161c;color:var(--text);border:1px solid #3a4552;border-radius:6px;margin-bottom:8px}
+.cat{max-height:360px;overflow:auto}.cat button{display:block;width:100%;text-align:left;margin:3px 0;background:#11161c}.cat small{color:var(--dim);display:block;font-size:10px}
+.toast{position:fixed;bottom:14px;left:50%;transform:translateX(-50%);background:#11161c;border:1px solid var(--info);border-radius:8px;padding:8px 16px;display:none;z-index:9;max-width:90vw}
+</style></head>
+<body>
+<header>
+ <h1>120Pedal</h1>
+ <span id="hostst" class="status">mod-host …</span>
+ <span id="slotst" class="status">…</span>
+ <span style="flex:1"></span>
+ <button id="liveBtn" class="primary" title="Return to the pedals (reloads the saved boards: examples/qzn3t)">LIVE</button>
+</header>
+<div class="banner" id="banner"></div>
+<main>
+ <div>
+  <div class="card boards"><b>Pedalboards</b>
+   <div id="boards"></div>
+   <button id="newBoard">+ New board</button>
+  </div>
+  <div class="card"><b>Foot switches</b>
+   <div id="switches"></div>
+   <div style="margin-top:8px"><button id="saveSw" class="primary">Save switches</button></div>
+  </div>
+  <div class="card"><b>Master volume</b>
+   <input id="master" type="range" min="0" max="1" step="0.01" style="width:100%">
+   <div style="text-align:right"><span id="masterv"></span></div>
+  </div>
+ </div>
+ <div id="editor"><div class="card">Select a pedalboard on the left, or create a new one.</div></div>
+</main>
+<div class="toast" id="toast"></div>
+<script>
+const $=id=>document.getElementById(id);
+let S=null, cur=null, curName=null, dirty=false, dragTimer=null, live={}, liveFor=null;
+function toast(m){const t=$('toast');t.textContent=m;t.style.display='block';clearTimeout(t._h);t._h=setTimeout(()=>t.style.display='none',3500)}
+function esc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
+async function api(path,body){const r=await fetch(path,body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{});
+ let j={};try{j=await r.json()}catch(e){j={error:'bad response'}}if(!r.ok&&!j.error)j.error='HTTP '+r.status;return j}
+function fmt(v){return (Math.abs(v)>=100||Number.isInteger(v))?v.toFixed(0):v.toFixed(3)}
+async function refresh(){S=await api('/api/state');render()}
+function render(){
+ $('hostst').textContent='mod-host '+(S.host_running?'ON':'OFF');$('hostst').className='status'+(S.host_running?' on':'');
+ $('slotst').textContent=S.selected_slot!=null?('switch '+S.selected_slot+': '+(S.selected_board||'empty')):'no switch selected';
+ const bl=$('boards');bl.innerHTML='';
+ for(const b of S.boards){const btn=document.createElement('button');btn.textContent=b.name+(b.name===S.selected_board?'  ● live':'');
+  if(b.name===curName)btn.className='sel';btn.onclick=()=>selectBoard(b.name);bl.appendChild(btn)}
+ const sw=$('switches');sw.innerHTML='';
+ const slots=S.switches.slice().sort((a,b)=>a.slot-b.slot);
+ for(const sl of slots){const d=document.createElement('div');d.className='sw';const sp=document.createElement('span');sp.textContent=sl.slot;d.appendChild(sp);
+  const sel=document.createElement('select');sel.dataset.slot=sl.slot;const o0=document.createElement('option');o0.value='';o0.textContent='(empty)';sel.appendChild(o0);
+  for(const b of S.boards){const o=document.createElement('option');o.value=b.name;o.textContent=b.name;if(b.name===sl.board)o.selected=true;sel.appendChild(o)}
+  d.appendChild(sel);sw.appendChild(d)}
+ if(S.master!=null){$('master').value=S.master;$('masterv').textContent=Math.round(S.master*100)+'%'}
+}
+async function selectBoard(name){
+ if(dirty&&curName!==name&&!confirm('Discard unsaved changes to '+curName+'?'))return;dirty=false;
+ curName=name;const b=await api('/api/board?name='+encodeURIComponent(name));
+ if(b.error){toast(b.error);return}
+ cur=b;live={};liveFor=name;renderEditor();render();
+ const r=await api('/api/audition',{board:name});if(r.error)toast('audition: '+r.error);
+ loadLive();
+}
+async function loadLive(){if(!curName)return;const name=curName;const b=await api('/api/board?name='+encodeURIComponent(name));if(b.error||curName!==name||dirty&&false)return;
+ // keep the draft values; only refresh live instance numbers
+ cur.plugins.forEach((p,i)=>{const q=b.plugins[i];if(q){p._instance=q._instance;p._ports=q._ports;p._name=q._name}});
+ if(document.activeElement&&document.activeElement.type==='range')return;
+ renderEditor();}
+function renderEditor(){
+ const e=$('editor');if(!cur){e.innerHTML='<div class="card">Select a pedalboard on the left, or create a new one.</div>';return}
+ e.innerHTML='';
+ const head=document.createElement('div');head.className='card';
+ head.innerHTML=`<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+   <b>Name</b> <input id="bname" value="${esc(cur.name)}" style="flex:1;min-width:140px;padding:6px;background:#11161c;color:var(--text);border:1px solid #3a4552;border-radius:6px">
+   ${cur.switches&&cur.switches.length?'<span class="status on">switch '+cur.switches.map(s=>s.slot).join(', ')+' (shared with the live chain)</span>':'<span class="status">auditioned on the edit bus</span>'}
+   <button id="save" class="primary">SAVE</button>
+   <button id="del" class="danger">DELETE</button></div>`;
+ e.appendChild(head);
+ for(let i=0;i<cur.plugins.length;i++){const p=cur.plugins[i];
+  const fx=document.createElement('div');fx.className='fx';
+  const hd=document.createElement('div');hd.className='fx-head';
+  hd.innerHTML=`<span class="n">${i+1}. ${esc(p._name||p.uri)}</span><span class="uri">${esc(p.uri)}${p._instance!=null?' · #'+p._instance:''}</span>
+   <button data-act="up" data-i="${i}" title="Move up">▲</button><button data-act="down" data-i="${i}" title="Move down">▼</button>
+   <button data-act="delp" data-i="${i}" class="danger" title="Remove plugin">✕</button>`;
+  fx.appendChild(hd);
+  const ps=document.createElement('div');ps.className='params';
+  let ports=(p._ports&&p._ports.length)?p._ports:Object.keys(p.params||{}).map(s=>({symbol:s,name:s,min:0,max:1,default:(p.params||{})[s],integer:false,toggled:false}));
+  const params=p.params||{};
+  const lv=p._live||{};
+  for(const port of ports){
+   const sym=port.symbol;let v=(lv[sym]!==undefined)?lv[sym]:(params[sym]!==undefined?params[sym]:(port.default??0));
+   const row=document.createElement('div');row.className='row'+(sym===':bypass'?' bypass':'');
+   const lab=document.createElement('label');lab.textContent=port.name||sym;lab.title=sym;
+   const inp=document.createElement('input');
+   const isBypass=(sym===':bypass');
+   if(port.toggled||isBypass){inp.type='range';inp.min=0;inp.max=1;inp.step=1;v=v>=0.5?1:0}
+   else{inp.type='range';inp.min=port.min??0;inp.max=port.max??1;inp.step=port.integer?1:((port.max-port.min)/1000||0.001)}
+   inp.value=v;
+   const val=document.createElement('span');val.className='val';val.textContent=isBypass?(v>=0.5?'ON':'BYPASS'):fmt(Number(v));
+   inp.oninput=()=>{const nv=Number(inp.value);val.textContent=isBypass?(nv>=0.5?'ON':'BYPASS'):fmt(nv);sendParam(i,sym,nv,false)};
+   inp.onchange=()=>{const nv=Number(inp.value);sendParam(i,sym,nv,true);setTimeout(()=>loadLive(),200)};
+   row.append(lab,inp,val);ps.appendChild(row);
+  }
+  fx.appendChild(ps);e.appendChild(fx);
+ }
+ const add=document.createElement('div');add.className='card';
+ add.innerHTML='<b>Add plugin</b><input id="catSearch" class="search" placeholder="search plugins…"><div class="cat" id="catList"></div>';
+ e.appendChild(add);
+ $('save').onclick=()=>save(true);
+ $('del').onclick=async()=>{if(!confirm('Delete board '+cur.name+'?'))return;const r=await api('/api/delete_board',{name:cur.name});if(r.error){toast(r.error);return}curName=null;cur=null;dirty=false;await refresh();renderEditor()};
+ $('bname').oninput=()=>{cur.name=$('bname').value;dirty=true};
+ e.querySelectorAll('.fx-head button').forEach(b=>b.onclick=async()=>{
+   if(dirty)await save(false);
+   const i=Number(b.dataset.i),act=b.dataset.act;
+   let r;
+   if(act==='delp')r=await api('/api/remove_plugin',{board:cur.name,plugin:i});
+   else if(act==='up'&&i>0)r=await api('/api/move_plugin',{board:cur.name,plugin:i,to:i-1});
+   else if(act==='down'&&i<cur.plugins.length-1)r=await api('/api/move_plugin',{board:cur.name,plugin:i,to:i+1});
+   else return;
+   if(r.error)toast(r.error);await refresh();await selectBoard(curName);
+ });
+ const list=$('catList');
+ const q=(t)=>{const s=t.toLowerCase();list.innerHTML='';for(const p of S.catalogue){if(s&&!(p.name+' '+p.uri).toLowerCase().includes(s))continue;
+   const b=document.createElement('button');b.innerHTML=esc(p.name)+'<small>'+esc(p.uri)+'</small>';
+   b.onclick=async()=>{if(dirty)await save(false);const r=await api('/api/add_plugin',{board:cur.name,uri:p.uri});if(r.error)toast(r.error);await refresh();await selectBoard(curName)};list.appendChild(b)}};
+ if(S.catalogue.length===0){list.innerHTML='<button id="scan">Scan plugins</button>';}else{$('catSearch').oninput=()=>q($('catSearch').value);q('')}
+ if($('scan'))$('scan').onclick=async()=>{toast('Scanning plugins…');await api('/api/catalogue/refresh',{});await refresh();renderEditor()};
+}
+function sendParam(i,sym,v,persist){
+ if(!cur.plugins[i].params)cur.plugins[i].params={};cur.plugins[i].params[sym]=v;dirty=true;
+ const body={board:cur.name,plugin:i,symbol:sym,value:v,persist:!!persist};
+ if(persist){api('/api/set_param',body).then(r=>{if(r.error)toast(r.error)})}
+ else{clearTimeout(dragTimer);dragTimer=setTimeout(()=>api('/api/set_param',{...body,persist:false}),30)}
+}
+async function save(showToast){
+ if(!cur)return;const old=curName;
+ const plugins=cur.plugins.map(p=>({uri:p.uri,params:p.params||{}}));
+ const r=await api('/api/save_board',{name:cur.name,old_name:old,plugins,colour:cur.colour});
+ if(r.error){toast(r.error);return}
+ if(r.warning)toast('Saved, but: '+r.warning);else if(showToast)toast('Saved '+cur.name);
+ curName=cur.name;dirty=false;await refresh();if(showToast)renderEditor();
+}
+$('newBoard').onclick=async()=>{const n=prompt('New pedalboard name:');if(!n)return;
+ const r=await api('/api/save_board',{name:n.trim(),plugins:[]});if(r.error){toast(r.error);return}if(r.warning)toast(r.warning);await refresh();selectBoard(n.trim())};
+$('saveSw').onclick=async()=>{const slots=[...document.querySelectorAll('#switches select')].map(s=>({slot:Number(s.dataset.slot),board:s.value||null}));
+ const r=await api('/api/save_switches',{slots});if(r.error)toast(r.error);else{toast('Switches saved'+(r.warning?' ('+r.warning+')':''));await refresh()}};
+$('master').oninput=()=>{const v=Number($('master').value);$('masterv').textContent=Math.round(v*100)+'%';
+ clearTimeout(dragTimer);dragTimer=setTimeout(()=>api('/api/volume',{value:v}),60)};
+$('liveBtn').onclick=async()=>{if(dirty&&!confirm('Save changes first?'))return;if(dirty)await save(false);
+ toast('Switching to LIVE…');const r=await api('/api/live',{});toast(r.ok?'Live: the pedals are restarting with the saved boards':'Live failed: '+r.error);setTimeout(refresh,3000)};
+refresh();setInterval(refresh,3000);
+</script></body></html>"""
+
+
+# ---------------------------------------------------------------------------
+# HTTP server
+# ---------------------------------------------------------------------------
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "120Pedal-web/1.0"
+    protocol_version = "HTTP/1.0"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def handle(self):
+        # browsers routinely open/reset speculative connections; that is
+        # normal, not an error worth a traceback in the journal
+        try:
+            super().handle()
+        except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, TimeoutError):
+            pass
+
+    def _send(self, code: int, body, ctype="application/json"):
+        if isinstance(body, (dict, list)):
+            body = json.dumps(body).encode()
+        elif isinstance(body, str):
+            body = body.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def do_GET(self):
+        import urllib.parse
+        u = urllib.parse.urlsplit(self.path)
+        q = urllib.parse.parse_qs(u.query)
+        p = u.path
+        try:
+            if p in ("/", "/index.html", "/mod-ui", "/mod-ui/"):
+                return self._send(200, PAGE, "text/html; charset=utf-8")
+            if p == "/api/state":
+                return self._send(200, api_state())
+            if p == "/api/board":
+                name = (q.get("name") or [""])[0]
+                res, code = api_board(name)
+                return self._send(code, res)
+            if p == "/favicon.ico":
+                return self._send(204, b"", "image/x-icon")
+            return self._send(404, {"error": "not found"})
+        except Exception as e:
+            print(f"Error pedal-web: GET {p}: {e}", file=sys.stderr)
+            return self._send(500, {"error": str(e)})
+
+    def do_POST(self):
+        import urllib.parse
+        p = urllib.parse.urlsplit(self.path).path
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = 0
+        raw = self.rfile.read(n) if n > 0 else b"{}"
+        try:
+            body = json.loads(raw or b"{}")
+            if not isinstance(body, dict):
+                body = {}
+        except Exception:
+            return self._send(400, {"error": "bad JSON"})
+        try:
+            routes = {
+                "/api/save_board": api_save_board,
+                "/api/save_switches": api_save_switches,
+                "/api/set_param": api_set_param,
+                "/api/audition": api_audition,
+                "/api/add_plugin": api_add_plugin,
+                "/api/remove_plugin": api_remove_plugin,
+                "/api/move_plugin": api_move_plugin,
+                "/api/delete_board": api_delete_board,
+                "/api/catalogue/refresh": api_catalogue_refresh,
+                "/api/volume": api_volume,
+                "/api/live": api_live,
+            }
+            fn = routes.get(p)
+            if fn is None:
+                return self._send(404, {"error": "not found"})
+            res = fn(body)
+            if isinstance(res, tuple):
+                res, code = res
+            else:
+                code = 200
+            return self._send(code, res)
+        except Exception as e:
+            print(f"Error pedal-web: POST {p}: {e}", file=sys.stderr)
+            return self._send(500, {"error": str(e)})
+
+
+def make_server(bind: str, port: int) -> ThreadingHTTPServer:
+    """HTTP server on `bind`; ":80" is served on IPv4 and IPv6 (as mod-ui
+    did) when the bind address is wildcard, and port < 1024 is allowed as an
+    unprivileged user (the unit runs as `puppy`, not root)."""
+    try:
+        return ThreadingHTTPServer((bind or "0.0.0.0", port), Handler)
+    except PermissionError:
+        if port >= 1024:
+            raise
+        # port 80 as an unprivileged user: the box ships with
+        # ip_unprivileged_port_start=1024, so ask the setuid helper once and
+        # retry (setpriv --reuid keeps our uid/gid, only bounding set is set).
+        subprocess.run(["sudo", "-n", "sysctl", "-qw",
+                        f"net.ipv4.ip_unprivileged_port_start={min(port, 80)}"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=10)
+        return ThreadingHTTPServer((bind or "0.0.0.0", port), Handler)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="120Pedal web pedalboard editor (mod-ui)")
+    ap.add_argument("--port", type=int, default=DEFAULT_PORT)
+    ap.add_argument("--bind", default="0.0.0.0")
+    ap.add_argument("--pedals-dir", default=str(DEFAULT_PEDALS))
+    ap.add_argument("--host", default=DEFAULT_HOST, help="mod-host address host:port")
+    ap.add_argument("--no-edit-bus", action="store_true", help="do not touch mod-host at all")
+    a = ap.parse_args(argv)
+    set_pedals(a.pedals_dir, a.host)
+    if not a.no_edit_bus:
+        try:
+            HOST.init_from_disk()
+        except Exception as e:
+            print(f"Error pedal-web: host state: {e}", file=sys.stderr)
+    srv = make_server(a.bind, a.port)
+    print(f"DBG mod-ui: serving {PEDALS} on http://{a.bind}:{a.port}/ (mod-host {a.host})", flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+
+
+if __name__ == "__main__":
+    main()

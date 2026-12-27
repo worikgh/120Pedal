@@ -1891,6 +1891,7 @@ mod tests {
             plugins: vec![Plugin { uri: "http://x".into(), params: Default::default() }],
             pipes: vec![],
             volume: None,
+            extras: Default::default(),
         }];
         let names = names_from_boards(&a, &boards);
         assert_eq!(names[&1].name, "A");
@@ -1984,6 +1985,7 @@ mod tests {
                 plugins: vec![pedal_state::Plugin { uri: "http://x/a".into(), params: Default::default() }],
                 pipes: vec![],
                 volume: None,
+                extras: Default::default(),
             },
             Board {
                 version: 1,
@@ -1992,6 +1994,7 @@ mod tests {
                 plugins: vec![pedal_state::Plugin { uri: "http://x/b".into(), params: Default::default() }],
                 pipes: vec![],
                 volume: None,
+                extras: Default::default(),
             },
         ];
         for b in &boards {

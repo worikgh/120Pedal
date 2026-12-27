@@ -931,6 +931,7 @@ mod tests {
                 .collect(),
             pipes: vec![],
             volume: None,
+            extras: Default::default(),
         }
     }
 

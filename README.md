@@ -190,28 +190,37 @@ make
 ./mod-host -n -p 5555
 ```
 
-### mod-ui Installation
+### mod-ui (WEB mode)
 
-If not using Patchbox OS
+The real `mod-ui` (upstream-derived fork `worikgh/mod-ui`) is a git submodule
+at `mod-ui/` (pinned at `4ee3723`): `git submodule update --init mod-ui` after
+cloning.  It is not run on its own: WEB mode serves it on port 80 through the
+bridge `tools/mod-ui/mod-ui-bridge.py`, which edits the 120Pedal
+`PEDALS/boards/*.json` + `switches.json` files and drives `mod-host` with the
+local editor's planner (see "The three modes" below).  Prepare its Python
+venv and `libmod_utils.so` once (and whenever the submodule changes):
 
 ```bash
-cd
-git clone https://github.com/worikgh/mod-ui.git
-cd mod-ui
-python3 -m venv myenv
-source myenv/bin/activate
-pip3 install -r requirements.txt
-
-# Apply necessary patches
-find myenv/lib/python* -name httputil.py | xargs sed -i 's/collections.MutableMapping/collections.abc.MutableMapping/'
-make -C utils
-export MOD_DEV_ENVIRONMENT=0
-python3 ./server.py
+tools/mod-ui/setup.sh            # idempotent: venv ~/.local/share/mod-ui-env + make -C mod-ui/utils
+tools/mod-ui/setup.sh --check    # exit 0 when ready
+tools/mod-ui/install.sh          # installs/restarts the modep-mod-ui unit
 ```
 
-Access the interface at `http://<your-pi-ip>:8888`  (**Not HTTPS**)
+The pip packages come from a local wheelhouse
+(`~/.cache/120pedal/mod-ui-wheels`, populate once with network:
+`tools/mod-ui/setup.sh --download`); after that setup is offline (tornado is
+pinned to 4.5.3 and `collections.MutableMapping` is shimmed by the venv's
+`.pth` — no submodule file is edited).  Needs `python3-venv`, `python3-dev`,
+`liblilv-dev`, `libjack-jackd2-dev`, `libasound2-dev` (`debian-packages` lists
+the first two for a freshly trimmed box).
 
-If using Patchbox OS access the interface at `http://<your-pi-ip>` (**Not HTTPS**)
+Tapping **WEB** on the Pi runs `examples/mod-ui`: it stops `mod-host`/`pd`,
+starts `mod-host -p 5555` with `PEDALS/Initialise`, runs `setup.sh` and
+restarts `modep-mod-ui`.  The browser page is `http://<your-pi-ip>/` (**Not
+HTTPS**).  If the submodule/venv is not available the bridge logs why and
+runs the fallback editor `tools/pedal-web/mod-ui` instead (the overlay shows
+a FALLBACK pill).  Top-banner **LIVE** on the page or on the Pi's overlay
+returns to the pedals (`examples/qzn3t`).
 
 ## Setting Up Pedals
 
@@ -499,18 +508,30 @@ The top-bar toggle has three segments:
   tuner, mute.
 - **EDIT** — the local touch-screen editor overlay above; the audio keeps
   running (no mode command is run).  Tapping EDIT again reopens the overlay.
-- **WEB** — the old `mod-ui` path (`examples/mod-ui` via `qzn3t_mod_ui.sh
-  web`): `mod-host`/`pd` are stopped, `modep-mod-ui` is started and LV2
-  plugins are edited from a browser (phone/laptop) as 120Pedal used to do.
-  While Web mode is active the Pi's screen shows a full-screen **Web
-  overlay** (`gui/src/web_mode.rs`) with the data a browser user is changing:
-  whether `mod-ui`/`mod-host` are running, the browser URL
-  (`http://<hostname>/`), the pedalboard loaded in `mod-host` with its plugin
-  chain (names and `ingen:value` control values from the board's `.ttl`),
-  and every stored pedalboard from `/var/modep/pedalboards`
-  (`<name>.pedalboard/<name>.ttl`, or plain `.ttl` files).  The overlay polls
-  files/systemd/mod-host on a background thread every 2 s.  Its **LIVE**
-  button switches back to Live (runs the mode command with `true`).
+- **WEB** — the real **mod-ui** (`mod-ui/` git submodule) in a browser
+  (phone/laptop), bridged to the 120Pedal files: `examples/mod-ui` via
+  `qzn3t_mod_ui.sh web` stops `mod-host`/`pd`, starts `mod-host` with the
+  generated PEDALS files loaded and restarts the `modep-mod-ui` unit.  The
+  unit runs `tools/mod-ui/start.sh` → the bridge `tools/mod-ui/mod-ui-bridge.py`
+  (port 80): mod-ui's pedalboard list, load, add/remove/drag/parameters and
+  Save are redirected onto `PEDALS/boards/*.json` + `switches.json` (+
+  `lv2-sets write`), with the planner from the local editor deciding the
+  live mod-host instance numbers (selected switch route untouched; an
+  unassigned board is auditioned on the mixer's edit bus, input 9).
+  Opening a board in mod-ui puts it on the edit bus so it is heard.  The
+  Python venv + `mod-ui/utils/libmod_utils.so` are prepared by
+  `tools/mod-ui/setup.sh` (wheelhouse `~/.cache/120pedal/mod-ui-wheels`, then
+  offline); when that is not available the bridge falls back to the
+  stdlib-Python editor `tools/pedal-web/mod-ui`.  While Web mode is active
+  the Pi's screen shows a full-screen **Web overlay** (`gui/src/web_mode.rs`)
+  with the data a browser user is changing: whether `mod-ui`/`mod-host` are
+  running (from the bridge state file `~/.cache/120pedal/mod-ui/state.json`
+  and `/proc`), the browser URL (`http://<hostname>/`), the board open in
+  mod-ui with its plugin chain (names and control values from
+  `PEDALS/boards/*.json`), and every stored PEDALS board.  The overlay polls
+  on a background thread every 2 s.  Its **LIVE** button (also a small LIVE
+  pill on the mod-ui page) switches back to Live (runs the mode command with
+  `true`, i.e. `examples/qzn3t`).
 
 `qzn3t_mod_ui.sh` accepts `true` (Live), `false` (old EDIT → mod-ui) and
 `web` (Web).  A `-c` command that does not know `web` (a custom script) can
