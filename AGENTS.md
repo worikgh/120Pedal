@@ -141,9 +141,19 @@ file current when behaviour changes.)
     The `/var/modep/lv2/gx*.lv2` that were symlinks into `/usr/lib/lv2` were
     copied to real directories (owned by puppy) first, as `debian-trim.sh`
     wants.  Verified: `GET /effect/list` shows `gui.thumbnail` for 62/79
-    plugins, `/effect/image/thumbnail.png?uri=…` serves the PNG.  No
-    screenshot generation is done (the bridge's board thumbnails stay the
-    `_png_1x1` solid colour).
+    plugins, `/effect/image/thumbnail.png?uri=…` serves the PNG.
+    **Board pictures**: `bridge_ctx.render_screenshot` renders each mirror
+    bundle's `screenshot.png`/`thumbnail.png` with mod-ui's own
+    `modtools.pedalboard.take_screenshot` (plugin modgui pictures on the
+    canvas + cables + hardware connectors, ~0.2–0.5 s) in `write_bundle`
+    (and once for old 1×1 colour tiles in `mirror_sync`); the module's
+    `get_pedalboard_info`/`get_plugin_info`/`get_plugin_gui` are re-bound to
+    the bridge's PEDALS-JSON versions and `lv2_init` is stubbed for the
+    render (a second `init()` empties the port cache → "broken plugin
+    port" warnings, no cables).  Fallback when the renderer is unavailable:
+    `_png_1x1` colour tile.  `info_from_board` hardware `midi_ins`/
+    `midi_outs` must be `[]` (a `{"valid": False}` dict makes the renderer
+    KeyError on `midi_in['symbol']`).
   - `tools/mod-ui/tests/` — `fake_host.py` (a fake mod-host: concurrent
     connections like mod-host) and `test_bridge.py`: run with
     `LV2_PATH=/var/modep/lv2 ~/.local/share/mod-ui-env/bin/python -m unittest
@@ -452,9 +462,9 @@ file current when behaviour changes.)
 - `cd lv2-sets && cargo build --release && ./target/release/lv2-sets check`
 - `perl -c cfgEffects`
 - bridge: `LV2_PATH=/var/modep/lv2 ~/.local/share/mod-ui-env/bin/python -m
-  unittest discover -s tools/mod-ui/tests -v` (23 tests: planner, JSON <->
+  unittest discover -s tools/mod-ui/tests -v` (25 tests: planner, JSON <->
   mod-ui mapping, live bridge over fake host + temp PEDALS, install-modgui
-  manifest merging)
+  manifest merging, screenshot render)
 - `tools/mod-ui/install-modgui.py --check` (all 61 gx bundles have their
   modgui assets next to the installed plugin)
 - `tools/mod-ui/setup.sh --check`

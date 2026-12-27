@@ -362,6 +362,69 @@ class BridgeCtxTests(unittest.TestCase):
         self.assertIn(("effect_2/out", "playback_1"), conns)
 
 
+class ScreenshotRenderTests(unittest.TestCase):
+    """The board thumbnails are rendered by mod-ui's `take_screenshot`
+    (`bridge_ctx.render_screenshot`), not the 1x1 colour tile."""
+
+    def test_tile_is_recognised(self):
+        d = Path(tempfile.mkdtemp(prefix="shot-tile-"))
+        try:
+            p = d / "thumbnail.png"
+            p.write_bytes(bridge_ctx._png_1x1("#336699"))
+            self.assertTrue(bridge_ctx._is_tile_png(p))
+            # a missing image counts as "needs rendering" too
+            self.assertTrue(bridge_ctx._is_tile_png(d / "missing.png"))
+            # a real PNG (any size) is not a tile: reuse a plugin thumbnail
+            real = REPO / "tools/mod-ui/modgui/gxts9.lv2/modgui/thumbnail-gxtubescreamer.png"
+            if real.exists():
+                self.assertFalse(bridge_ctx._is_tile_png(real))
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_render_screenshot_when_modtools_available(self):
+        modui = REPO / "mod-ui"
+        lib = modui / "utils" / "libmod_utils.so"
+        if not (modui / "modtools" / "pedalboard.py").exists() or not lib.exists():
+            self.skipTest("mod-ui submodule/libmod_utils.so not available")
+        if not HAVE_TORNADO:
+            self.skipTest("mod-ui venv not ready")
+        if str(modui) not in sys.path:
+            sys.path.insert(0, str(modui))
+        tmp = Path(tempfile.mkdtemp(prefix="shot-render-"))
+        try:
+            os.environ.setdefault("LV2_PATH", "/var/modep/lv2")
+            os.environ["MOD_HTML_DIR"] = str(modui / "html")
+            os.environ["MOD_DATA_DIR"] = str(tmp / "data")
+            import modtools.utils as mod_utils
+            try:
+                import mod.settings as mod_settings
+                # mod.settings may have been imported earlier by another test
+                # without the env set: point it at the real tree/cache
+                mod_settings.HTML_DIR = str(modui / "html")
+                mod_settings.CACHE_DIR = str(tmp / "cache")
+                mod_settings.DATA_DIR = str(tmp / "data")
+            except Exception:
+                pass
+            try:
+                mod_utils.init()
+            except Exception as e:
+                self.skipTest("modtools init failed: %s" % e)
+            board = SAMPLE_BOARDS["Amp"]
+            bdir = bridge_ctx.write_bundle(board, "Amp", tmp / "mirror")
+            thumb = bdir / "thumbnail.png"
+            shot = bdir / "screenshot.png"
+            self.assertTrue(thumb.is_file() and shot.is_file())
+            self.assertGreater(thumb.stat().st_size, 2000, "thumbnail is still the colour tile")
+            self.assertFalse(bridge_ctx._is_tile_png(thumb))
+            # 638x... thumbnail (MAX_THUMB is 640)
+            import struct
+            w, h = struct.unpack(">II", thumb.read_bytes()[16:24])
+            self.assertGreater(w, 100)
+            self.assertGreater(h, 50)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 def _load_install_modgui():
     import importlib.util
     spec = importlib.util.spec_from_file_location("install_modgui", TOOLS / "install-modgui.py")

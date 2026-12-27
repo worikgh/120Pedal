@@ -250,6 +250,80 @@ def _png_1x1(colour: str | None = None) -> bytes:
             + chunk(b"IEND", b""))
 
 
+_render_lock = threading.Lock()
+_render_warned = False
+
+
+def render_screenshot(bdir: Path, colour: str | None = None) -> bool:
+    """Render a board bundle's `screenshot.png` / `thumbnail.png` with
+    mod-ui's own renderer (`modtools.pedalboard.take_screenshot`: the
+    plugin modgui pictures laid out on the canvas, the jack cables and the
+    hardware connectors — what the MOD pedalboard list shows).
+
+    Returns False (and leaves the solid-colour `_png_1x1` images in place)
+    when the venv/mod-ui renderer is not available.  The renderer calls
+    `lv2_init()` again, which breaks the plugin port cache of the already
+    initialised lilv world (`get_plugin_info` then returns empty port lists
+    and every cable is skipped with "broken plugin port"), so `lv2_init` is
+    stubbed out for the render: the bridge's world is already loaded.
+    """
+    global _render_warned
+    try:
+        from modtools import utils as mod_utils  # type: ignore
+        from modtools import pedalboard as mod_pb  # type: ignore
+        import mod.settings as mod_settings  # type: ignore
+    except Exception as e:  # no venv / mod-ui not on sys.path (unit tests)
+        if not _render_warned:
+            _render_warned = True
+            log_err(f"screenshot renderer unavailable ({e}); using colour tiles")
+        return False
+    with _render_lock:
+        orig_init = mod_pb.lv2_init
+        # `modtools.pedalboard` binds `get_pedalboard_info` at import time
+        # (before the bridge patched it, if it was imported earlier): make it
+        # use the bridge's PEDALS-JSON version explicitly (bundle paths with
+        # spaces would otherwise go to lilv, which rejects the %20 IRI)
+        mod_pb.get_pedalboard_info = mod_utils.get_pedalboard_info
+        mod_pb.get_plugin_info = mod_utils.get_plugin_info
+        mod_pb.get_plugin_gui = mod_utils.get_plugin_gui
+        try:
+            mod_pb.lv2_init = lambda: None
+            cache = str(Path(mod_settings.CACHE_DIR))
+            mod_pb.take_screenshot(str(bdir), mod_settings.HTML_DIR, cache, None)
+        except Exception as e:
+            import traceback
+            log_err(f"screenshot render for {bdir.name} failed: {e}")
+            log_err(traceback.format_exc())
+            try:
+                mod_pb.lv2_init = orig_init
+            except Exception:
+                pass
+            return False
+        else:
+            mod_pb.lv2_init = orig_init
+    shot = bdir / "screenshot.png"
+    thumb = bdir / "thumbnail.png"
+    if shot.is_file() and thumb.is_file() and shot.stat().st_size > 200 and thumb.stat().st_size > 200:
+        return True
+    # the renderer gave up (or wrote a tiny image): fall back to the tile
+    for name in ("screenshot.png", "thumbnail.png"):
+        (bdir / name).write_bytes(_png_1x1(colour))
+    return False
+
+
+def _is_tile_png(path: Path) -> bool:
+    """True for the placeholder 1x1 solid-colour PNG (`_png_1x1`), i.e. a
+    bundle whose screenshot has not been rendered yet."""
+    try:
+        data = path.read_bytes()[:24]
+    except OSError:
+        return True
+    if len(data) < 24 or data[:8] != b"\x89PNG\r\n\x1a\n" or data[12:16] != b"IHDR":
+        return True
+    w, h = struct.unpack(">II", data[16:24])
+    return w <= 1 or h <= 1
+
+
 def _ttl_escape(text: str) -> str:
     return text.replace("\\", "\\\\").replace('"', '\\"')
 
@@ -485,6 +559,9 @@ def write_bundle(board: dict, title: str | None = None, mirror: Path | None = No
     }
     for name, data in files.items():
         (bdir / name).write_bytes(data)
+    # real pedal picture (modtools renderer); leaves the colour tile when it
+    # is not available (tests without the venv)
+    render_screenshot(bdir, board.get("colour"))
     STATE.board_for_bundle[str(bdir)] = board.get("name") or title
     return bdir
 
@@ -506,6 +583,8 @@ def ensure_default_bundle(mirror: Path | None = None) -> Path:
     for img in ("thumbnail.png", "screenshot.png"):
         if not (bdir / img).exists():
             (bdir / img).write_bytes(_png_1x1("#3a4552"))
+    if _is_tile_png(bdir / "thumbnail.png"):
+        render_screenshot(bdir, "#3a4552")
     return bdir
 
 
@@ -535,6 +614,10 @@ def mirror_sync(pedals: Path | None = None, mirror: Path | None = None) -> None:
         if current != ttl or not (bdir / "manifest.ttl").exists():
             write_bundle(b, title, mirror)
         else:
+            # a mirror from before the screenshot renderer holds the 1x1
+            # solid-colour tile: render the real picture once
+            if _is_tile_png(bdir / "thumbnail.png"):
+                render_screenshot(bdir, b.get("colour"))
             STATE.board_for_bundle[str(bdir)] = b["name"]
     for p in list(mirror.iterdir()):
         if p.is_dir() and str(p) not in wanted and p.name != DEFAULT_PEDALBOARD:
@@ -590,7 +673,7 @@ def info_from_board(board: dict, title: str | None = None) -> dict:
         "connections": connections,
         "hardware": {
             "audio_ins": 2, "audio_outs": 2, "cv_ins": 0, "cv_outs": 0,
-            "midi_ins": [{"valid": False}], "midi_outs": [{"valid": False}],
+            "midi_ins": [], "midi_outs": [],
             "serial_midi_in": False, "serial_midi_out": False,
             "midi_merger_out": False, "midi_broadcaster_in": False,
         },
