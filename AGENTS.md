@@ -63,7 +63,13 @@ file current when behaviour changes.)
   `--web` / `--mod-ui-pedalboards DIR` / `$MOD_UI_PEDALBOARDS_DIR` for
   screenshots/tests.  `gui/qzn3t_mod_ui.sh` accepts `true|false|web`.
 - **`mod-ui/` — git submodule** (`https://github.com/worikgh/mod-ui`, pinned
-  at `4ee3723`, branch `master`): the real upstream-derived mod-ui, unmodified.
+  at `f9123a10`, branch `master`; `f9123a10` is the one local commit on top of
+  `4ee3723`: `utils_lilv.cpp` `_get_plugin_info_mini` zeroes `PluginInfo_Mini`
+  and `_fill_plugin_info_mini_from_full` copies `iotype` — a modgui without
+  screenshot/thumbnail (gxmetal_amp/head) left uninitialised `gui.*` pointers
+  that `get_all_plugins`/ctypes strlen'd → SIGSEGV in `/effect/list`, so the
+  WEB page could not load; rebuild `mod-ui/utils` after pulling
+  (`tools/mod-ui/setup.sh` does it when the .cpp is newer than the .so)).
   WEB mode runs it through the bridge `tools/mod-ui/mod-ui-bridge.py` (which
   imports `mod.webserver` from the submodule and starts it with `webserver.run()`
   on port 80: `server.py` hardcodes 8888).  The bridge redirects mod-ui's
