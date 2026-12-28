@@ -29,13 +29,35 @@ file current when behaviour changes.)
   (and bare negative codes).  `HostWorker` runs requests on a thread for
   param_set/get.  Errors → human text (`error_text()`).
 - `gui/src/lv2/catalogue.rs` — `Catalogue`, `CataloguePlugin`, `Port`
-  (min/max/default/integer/toggled/logarithmic/units), `Port::pos_to_value` /
-  `value_to_pos` / `clamp`, `CatalogueLoader` (cache → background scan).
+  (min/max/default/integer/toggled/logarithmic/units/scalePoints),
+  `Port::pos_to_value` / `value_to_pos` / `clamp`, `Port::is_enum` /
+  `option_label` (named options from `lv2:scalePoint`, e.g. gx_amp's
+  `model` "12ax7"…"--", `t_model` "Bassman Style"…"Off", `c_model`
+  "4x12"…"Off"), `CatalogueLoader` (cache → background scan).
+  `Catalogue.version` = `CACHE_VERSION` (4): a cache without the current
+  version is ignored and rescanned (`load_cache()` returns `None`), so a
+  stale scan from an older `lv2-catalogue` helper is not trusted.  (2: the
+  integer min/max fix below; 3: `scalePoints`, briefly written as
+  `scale_points` before the serde rename; 4: re-scan those.)
+  `ensure_loaded(false)` leaves an already `Ready` catalogue alone, so
+  `EditorOverlay::open()` does not replace a `--catalogue` fixture or a
+  finished scan with the on-disk cache.
 - `gui/src/lv2/lilv_shim.c` — C program built by `gui/build.rs` (needs
   `pkg-config lilv-0`) into `gui/target/{debug,release}/lv2-catalogue`;
   `catalogue::helper_path()` finds it next to the exe (or
   `$QZN3T_LV2_CATALOGUE`).  Cache: `~/.cache/120pedal/lv2-catalogue.json`
-  (override `$QZN3T_CACHE_DIR`).
+  (override `$QZN3T_CACHE_DIR`).  **Integer port ranges**: `lv2:minimum` /
+  `lv2:maximum` / `lv2:default` may be integer literals (`lv2:integer` ports
+  such as gx_amp's `model` 0..18, `t_model` 0..26, `c_model` 0..18);
+  `lilv_node_is_float` is false for those, so the shim accepts
+  `lilv_node_is_int` too and calls `lilv_node_as_float` (accepts both).  The
+  old code fell back to max 1 → `model`/`t_model`/`c_model` showed as a 0/1
+  stepper instead of the enum.  **Scale points**: each port also carries
+  `"scalePoints":[{"value":0,"label":"12ax7"},…]` sorted by value (the
+  `lv2:scalePoint` labels mod-ui shows for the enumeration options); the
+  Rust field is `scale_points` with `#[serde(rename = "scalePoints")]`.
+  `lv2-sets/c/lilv_shim.c` is the same file and was fixed identically (keep
+  the two in sync).
 - `gui/src/main.rs` — wiring: CLI args, `EditorOverlay`, `ModeToggle`
   (`controls.rs`) has three segments LIVE | EDIT | WEB.  EDIT sets
   `editor_flag` when `!args.mod_ui` (audio is not restarted; overlay on the
@@ -355,7 +377,11 @@ file current when behaviour changes.)
   `SDL_VIDEODRIVER=dummy SDL_RENDER_DRIVER=software QZN3T_PEDALS_DIR=$PWD/PEDALS
   gui/target/debug/qzn3t-gui -c /bin/true -x 1280 -y 640 --screenshot out.bmp
   [--edit | --edit-boards | --edit-browse <board> | --edit-controls <board>.<idx>]
-  [--catalogue fixture.json] [--click x,y ...]`.  Convert with `convert out.bmp out.png`.
+  [--edit-scroll <px>] [--catalogue fixture.json] [--click x,y ...]`.
+  Convert with `convert out.bmp out.png`.  `--edit-scroll 9999` scrolls the
+  Controls list to its bottom (e.g. `--edit-controls AMP-X.0 --edit-scroll
+  9999` shows Treble … HIGHGAIN; add `--click 700,310` to open the Model
+  option list).
   `--catalogue` skips the scan (fixture: `{"plugins":[CataloguePlugin...]}`;
   a real scan output can be made with `gui/target/release/lv2-catalogue > cat.json`).
 
@@ -460,8 +486,34 @@ file current when behaviour changes.)
     (helpers `pedal_rows`, `pedals_list`, `board_list`, `control_rows`,
     `browse_rows`, `browse_search`).  The overlay's pointer hit test is the
     whole window, so the `press_*` functions do the hit testing themselves.
-  - The Controls screen scroll drag starts only when the press misses all
-    rows; sliders drag horizontally from anywhere in the row.
+  - Controls screen: **one row per port; the list scrolls** (AMP-X / gx_amp
+    has 14 ports, only ~6 rows fit at 1280x640 — Treble, Cabinet, Presence,
+    Model, Tonestack Model, Cab Model, HIGHGAIN are below the fold).  There
+    is a **scroll thumb on the right edge of the list** (`paint_controls`,
+    via `max_scroll`) so the list is visibly scrollable.  The scroll drag
+    starts when the press misses all *visible* rows: the label area / side
+    margins / gaps / the strip below the last row (the old code did not clip
+    hit-testing to the list, so a tap on the clipped strip hit an invisible
+    row — e.g. a Treble drag — instead of scrolling; `press_controls` now
+    skips rows outside `list` and intersects the row rect with the list).
+    `max_scroll` for Controls must add `self.scroll` back when deriving the
+    content height from the laid-out row rects (they already have
+    `- self.scroll` applied): otherwise the maximum shrinks as the user
+    scrolls and the list stops about half way (Tonestack Model / Cab Model /
+    HIGHGAIN stayed off-screen).  Sliders drag horizontally from anywhere in
+    the (visible) row.  Row types: **toggled** ports (BYPASS, HIGHGAIN) are
+    switches (tap flips); **enumerations with scale points** (`Port::is_enum`,
+    e.g. gx_amp's Model / Tonestack Model / Cab Model) draw a select box with
+    the current option's label (the web front end's name: "12ax7", "Bassman
+    Style", "4x12") and a tap opens `Screen::PickOption` (a scrollable list
+    of the named options, `press_pick_option` / `paint_pick_option`); the
+    Controls scroll offset is kept in `controls_scroll` and restored on
+    return (tap an option sets it, BACK returns unchanged).  **Integer ports
+    without scale points** are -/+ steppers with step 1; toggles flip on
+    press.  The footer AUDITION / STOP button toggles the edit bus
+    (`controls_audition_button`, same rect in paint and press).
+    `--edit-scroll <px>` (screenshot mode) scrolls the editor list, e.g.
+    `--edit-controls AMP-X.0 --edit-scroll 9999` shows the bottom rows.
   - The Browse SEARCH button opens the text prompt (on-screen keyboard);
     the `browse_return` field remembers the board while the prompt is open.
   - When `catalogue.state` is `Idle`/`Scanning`, Browse/Controls show

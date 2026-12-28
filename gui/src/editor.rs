@@ -49,6 +49,9 @@ pub enum Screen {
     PickBoard { slot: u8 },
     /// Pick a colour for a board
     PickColour { board: String },
+    /// Pick one of an enumeration control's named options (`lv2:scalePoint`),
+    /// e.g. gx_amp's Model ("12ax7", "12AU7", …) or Cab Model ("4x12", …)
+    PickOption { board: String, plugin: usize, port: String },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -115,6 +118,9 @@ pub struct EditorOverlay {
     selected_board: Option<String>,
     /// Controls scroll (pixels to drag the slider value by when finger moves)
     drag_start: Option<DragStart>,
+    /// The Controls screen's scroll offset while its option picker is open,
+    /// restored when the picker returns to Controls
+    controls_scroll: f32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -159,6 +165,7 @@ impl EditorOverlay {
             prompt_return: None,
             selected_board: None,
             drag_start: None,
+            controls_scroll: 0.0,
         }
     }
 
@@ -176,6 +183,13 @@ impl EditorOverlay {
 
     pub fn is_open(&self) -> bool {
         self.open
+    }
+
+    /// Set the current scroll offset (clamped to the screen's maximum);
+    /// used by the headless `--edit-scroll` screenshot option and tests
+    pub fn set_scroll(&mut self, px: f32) {
+        let theme = self.theme();
+        self.scroll = px.clamp(0.0, self.max_scroll(&theme));
     }
 
     fn theme(&self) -> Theme {
@@ -275,11 +289,37 @@ impl EditorOverlay {
         )
     }
 
-    fn control_rows(&self, theme: &Theme, board: &str, plugin: usize) -> (RectF, Vec<ControlRow>) {
+    /// The visible list area of the Controls screen: the body above the
+    /// footer, with a strip on the right for the scroll indicator
+    fn controls_list(&self, theme: &Theme) -> RectF {
         let body = self.body(theme);
         let inner = body.inset_xy(theme.pad(), theme.gap());
-        let (_spacer, _) = inner.split_bottom(theme.px(64.0) + theme.gap());
-        let list = RectF::new(inner.x, inner.y, inner.w, inner.h - theme.px(64.0) - theme.gap());
+        let list_h = (inner.h - theme.px(64.0) - theme.gap()).max(0.0);
+        RectF::new(inner.x, inner.y, inner.w - theme.px(14.0), list_h)
+    }
+
+    /// The AUDITION / STOP button on the Controls screen's footer
+    fn controls_audition_button(&self, theme: &Theme) -> RectF {
+        let body = self.body(theme);
+        let inner = body.inset_xy(theme.pad(), theme.gap());
+        let footer = RectF::new(inner.x, inner.bottom() - theme.px(64.0), inner.w, theme.px(64.0));
+        RectF::new(
+            footer.right() - theme.px(160.0),
+            footer.y + theme.px(4.0),
+            theme.px(150.0),
+            footer.h - theme.px(8.0),
+        )
+    }
+
+    /// Horizontal extent of one control row (label, lane, reset)
+    fn control_row_rect(&self, theme: &Theme, list: RectF, y: f32) -> RectF {
+        let row_w = (list.w - theme.px(16.0)).min(theme.px(900.0));
+        let x = list.x + (list.w - row_w) / 2.0;
+        RectF::new(x, y, row_w, theme.px(CTRL_H))
+    }
+
+    fn control_rows(&self, theme: &Theme, board: &str, plugin: usize) -> (RectF, Vec<ControlRow>) {
+        let list = self.controls_list(theme);
         let uri = self
             .state
             .board(board)
@@ -297,10 +337,8 @@ impl EditorOverlay {
         ports.extend(cp.ports.iter().filter(|p| !p.is_bypass()).cloned());
         let mut rows = Vec::new();
         let mut y = list.y - self.scroll + theme.gap();
-        let row_w = (list.w - theme.px(16.0)).min(theme.px(900.0));
-        let x = list.x + (list.w - row_w) / 2.0;
         for port in ports {
-            let row = RectF::new(x, y, row_w, theme.px(CTRL_H));
+            let row = self.control_row_rect(theme, list, y);
             let (value_area, rst) = row.split_right(theme.px(64.0));
             let (label_area, lane_area) = value_area.split_left(theme.px(190.0));
             let _ = label_area;
@@ -310,6 +348,20 @@ impl EditorOverlay {
             y += theme.px(CTRL_H + 6.0);
         }
         (list, rows)
+    }
+
+    /// One step of a -/+ stepper: every integer control is a list of whole
+    /// values (gx_amp's `model` 0..18 is the valve list, `t_model` 0..26 the
+    /// tonestacks), so one tap moves to the next value
+    fn integer_step(_port: &Port) -> f32 {
+        1.0
+    }
+
+    /// Geometric -/+ button rects for an integer control row
+    fn stepper_buttons(theme: &Theme, lane: RectF) -> (RectF, RectF) {
+        let minus = RectF::new(lane.x, lane.y, theme.px(56.0), lane.h);
+        let plus = RectF::new(lane.right() - theme.px(56.0), lane.y, theme.px(56.0), lane.h);
+        (minus, plus)
     }
 
     /// True when the title bar's Back would leave the editor with unsaved
@@ -347,6 +399,11 @@ impl EditorOverlay {
             }
             Screen::PickColour { .. } => {
                 self.screen = Screen::Boards;
+            }
+            Screen::PickOption { board, plugin, .. } => {
+                // Back to the Controls screen where it was left
+                self.screen = Screen::Controls { board, plugin };
+                self.scroll = self.controls_scroll;
             }
         }
     }
@@ -386,6 +443,9 @@ impl EditorOverlay {
             Screen::Prompt { action, kind, .. } => self.press_prompt(&theme, &action, kind, x, y),
             Screen::PickBoard { slot } => self.press_pick_board(&theme, slot, x, y),
             Screen::PickColour { board } => self.press_pick_colour(&theme, &board, x, y),
+            Screen::PickOption { board, plugin, port } => {
+                self.press_pick_option(&theme, &board, plugin, &port, x, y)
+            }
         }
     }
 
@@ -683,32 +743,82 @@ impl EditorOverlay {
 
     fn press_controls(&mut self, theme: &Theme, board: &str, plugin: usize, x: f32, y: f32) {
         let (list, rows) = self.control_rows(theme, board, plugin);
-        let _ = list;
+        // Footer: the AUDITION / STOP button toggles the edit bus
+        if self.controls_audition_button(theme).contains(x, y) {
+            if self.state.edit_bus.as_deref() == Some(board) {
+                self.state.audition(None);
+            } else {
+                self.state.audition(Some(board));
+            }
+            return;
+        }
+        // Only rows actually inside the visible list take taps: a row scrolled
+        // past the list edge is painted clipped away, so a tap there would hit
+        // an invisible control (it used to start a Treble drag when tapping the
+        // footer band).  Taps on the clipped part fall through to scrolling.
         for (idx, r) in rows.iter().enumerate() {
+            if r.row.bottom() <= list.y || r.row.y >= list.bottom() {
+                continue;
+            }
+            let visible = r.row.intersect(&list);
             if r.reset.contains(x, y) {
                 self.state.reset_param(board, plugin, &r.port.symbol);
                 return;
             }
-            if r.row.contains(x, y) {
-                if r.port.toggled || r.port.integer && false {
-                    // toggles flip on press
-                    let cur = self.param_value(board, plugin, &r.port);
-                    let next = if cur >= 0.5 { 0.0 } else { 1.0 };
-                    self.state.set_param(board, plugin, &r.port.symbol, next, true);
-                    return;
-                }
-                // Start dragging the lane
+            if !visible.contains(x, y) {
+                continue;
+            }
+            if r.port.toggled {
+                // toggles flip on press
                 let cur = self.param_value(board, plugin, &r.port);
-                let v = self.value_for_x(&r.port, &r.lane, x);
-                self.state.set_param(board, plugin, &r.port.symbol, v, true);
-                self.drag = Some(Drag::Control {
-                    plugin,
-                    port: idx,
-                    lane: r.lane,
-                });
-                self.drag_start = Some(DragStart { value: cur });
+                let next = if cur >= 0.5 { 0.0 } else { 1.0 };
+                self.state.set_param(board, plugin, &r.port.symbol, next, true);
                 return;
             }
+            if r.port.is_enum() {
+                // Enumeration with named options (Model, Tonestack Model,
+                // Cab Model): tapping the row opens the pick list.  The
+                // Controls scroll offset is kept so returning lands on the
+                // same rows.
+                self.controls_scroll = self.scroll;
+                self.scroll = 0.0;
+                self.screen = Screen::PickOption {
+                    board: board.to_string(),
+                    plugin,
+                    port: r.port.symbol.clone(),
+                };
+                return;
+            }
+            if r.port.integer {
+                // -/+ stepper (integer without named options): the buttons
+                // step by one, the middle shows the value and does nothing
+                let step = Self::integer_step(&r.port);
+                let (minus, plus) = Self::stepper_buttons(theme, r.lane);
+                let cur = self.param_value(board, plugin, &r.port);
+                let next = if minus.contains(x, y) {
+                    Some(cur - step)
+                } else if plus.contains(x, y) {
+                    Some(cur + step)
+                } else {
+                    None
+                };
+                if let Some(v) = next {
+                    let v = r.port.clamp(v);
+                    self.state.set_param(board, plugin, &r.port.symbol, v, true);
+                }
+                return;
+            }
+            // Start dragging the lane
+            let cur = self.param_value(board, plugin, &r.port);
+            let v = self.value_for_x(&r.port, &r.lane, x);
+            self.state.set_param(board, plugin, &r.port.symbol, v, true);
+            self.drag = Some(Drag::Control {
+                plugin,
+                port: idx,
+                lane: r.lane,
+            });
+            self.drag_start = Some(DragStart { value: cur });
+            return;
         }
         // No control hit: a vertical drag scrolls the control list
         self.drag = Some(Drag::Scroll {
@@ -981,6 +1091,57 @@ impl EditorOverlay {
         body.inset_xy(theme.pad(), theme.gap())
     }
 
+    /// The catalogue metadata of a plugin on a board
+    fn plugin_meta(&self, board: &str, plugin: usize) -> Option<CataloguePlugin> {
+        let uri = self
+            .state
+            .board(board)
+            .and_then(|b| b.plugins.get(plugin))
+            .map(|p| p.uri.clone())?;
+        self.state
+            .catalogue
+            .catalogue()
+            .and_then(|c| c.find(&uri).or_else(|| c.find_uri_suffix(&uri)).cloned())
+    }
+
+    /// The catalogue port named `symbol` on a plugin
+    fn port_of(&self, board: &str, plugin: usize, symbol: &str) -> Option<Port> {
+        self.plugin_meta(board, plugin)
+            .and_then(|cp| cp.ports.into_iter().find(|p| p.symbol == symbol))
+    }
+
+    /// The display name of a control port (`lv2:name`, e.g. "Model",
+    /// "Tonestack Model", "Cab Model")
+    fn port_name(&self, board: &str, plugin: usize, symbol: &str) -> Option<String> {
+        self.port_of(board, plugin, symbol).map(|p| p.name)
+    }
+
+    fn press_pick_option(&mut self, theme: &Theme, board: &str, plugin: usize, port: &str, x: f32, y: f32) {
+        let list = self.pick_list(theme);
+        let row_h = theme.px(ROW_H);
+        let Some(p) = self.port_of(board, plugin, port) else {
+            self.screen = Screen::Controls { board: board.to_string(), plugin };
+            self.scroll = self.controls_scroll;
+            return;
+        };
+        let mut y0 = list.y - self.scroll;
+        for sp in &p.scale_points {
+            let row = RectF::new(list.x, y0, list.w, row_h - theme.px(6.0));
+            y0 += row_h;
+            // only rows visible inside the list take taps (a row scrolled
+            // past the edge is painted clipped away)
+            if row.bottom() <= list.y || row.y >= list.bottom() {
+                continue;
+            }
+            if row.intersect(&list).contains(x, y) {
+                self.state.set_param(board, plugin, port, p.clamp(sp.value), true);
+                self.screen = Screen::Controls { board: board.to_string(), plugin };
+                self.scroll = self.controls_scroll;
+                return;
+            }
+        }
+    }
+
     fn prompt_panel(&self) -> (RectF, RectF) {
         let b = self.bounds;
         let w = (b.w * 0.60).min(760.0).max(320.0);
@@ -1046,17 +1207,25 @@ impl EditorOverlay {
                 (n as f32 * theme.px(ROW_H) - rest.h).max(0.0)
             }
             Screen::Controls { board, plugin } => {
-                let (list, _) = self.control_rows(theme, board, *plugin);
-                let uri = self
-                    .state
-                    .board(board)
-                    .and_then(|b| b.plugins.get(*plugin))
-                    .map(|p| p.uri.clone());
-                let n = uri
-                    .and_then(|u| self.state.catalogue.catalogue().and_then(|c| c.find(&u)))
-                    .map(|cp| cp.ports.len())
+                // Row rects are positioned with `- self.scroll` applied, so
+                // add the current scroll back to get the scroll-independent
+                // content height (using the scrolled bottom directly would
+                // shrink the maximum as the user scrolls, capping the list
+                // at about half way)
+                let (list, rows) = self.control_rows(theme, board, *plugin);
+                let content_h = rows
+                    .last()
+                    .map(|r| r.row.bottom() - list.y + self.scroll + theme.gap())
+                    .unwrap_or(0.0);
+                (content_h - list.h).max(0.0)
+            }
+            Screen::PickOption { board, plugin, port } => {
+                let list = self.pick_list(theme);
+                let n = self
+                    .port_of(board, *plugin, port)
+                    .map(|p| p.scale_points.len())
                     .unwrap_or(0);
-                (n as f32 * theme.px(CTRL_H + 6.0) - list.h).max(0.0)
+                (n as f32 * theme.px(ROW_H) - list.h).max(0.0)
             }
             _ => 0.0,
         }
@@ -1187,7 +1356,8 @@ impl Widget for EditorOverlay {
                         | Screen::Boards
                         | Screen::Browse { .. }
                         | Screen::Controls { .. }
-                        | Screen::PickBoard { .. } => {
+                        | Screen::PickBoard { .. }
+                        | Screen::PickOption { .. } => {
                             let theme = self.theme();
                             let (top, ..) = self.top_bar(&theme);
                             if !top.contains(event.x, event.y) && self.max_scroll(&theme) > 0.0 {
@@ -1261,6 +1431,11 @@ impl Widget for EditorOverlay {
             Screen::Prompt { title, .. } => title.clone(),
             Screen::PickBoard { slot } => format!("BOARD ON SWITCH {slot}"),
             Screen::PickColour { board } => format!("COLOUR OF {board}"),
+            Screen::PickOption { board, plugin, port } => {
+                let name = self.plugin_name(board, *plugin);
+                let port_name = self.port_name(board, *plugin, port).unwrap_or_else(|| port.clone());
+                format!("{port_name}  —  {name}")
+            }
         };
         canvas.text(&title_text, title, title_font, theme.font_heading(), TEXT, Align::Center, VAlign::Middle);
         // Unsaved-changes badge: next to the title, so a dirty draft is
@@ -1287,6 +1462,9 @@ impl Widget for EditorOverlay {
             Screen::Prompt { .. } => self.paint_prompt(canvas),
             Screen::PickBoard { slot } => self.paint_pick_board(canvas, slot),
             Screen::PickColour { board } => self.paint_pick_colour(canvas, &board),
+            Screen::PickOption { board, plugin, port } => {
+                self.paint_pick_option(canvas, &board, plugin, &port)
+            }
         }
         // Toast: drawn over the screen, just below the top bar (the screen
         // body would cover it if it were drawn with the top bar)
@@ -1634,16 +1812,35 @@ impl EditorOverlay {
                 let knob_x = if on { t.right() - tr } else { t.x + tr };
                 canvas.fill_circle(knob_x, t.center_y(), tr - theme.px(5.0), TEXT);
                 canvas.text(if on { "ON" } else { "OFF" }, RectF::new(t.right() + theme.px(10.0), t.y, theme.px(70.0), t.h), FONT_SANS_BOLD, theme.font_body(), if on { TEXT } else { TEXT_DIM }, Align::Left, VAlign::Middle);
+            } else if r.port.is_enum() {
+                // Named enumeration (Model, Tonestack Model, Cab Model): a
+                // select box showing the web front end's option label; a tap
+                // opens the list of options
+                let label = r.port.option_label(value).unwrap_or("");
+                let box_rect = RectF::new(r.lane.x, r.lane.y, r.lane.w, r.lane.h);
+                canvas.fill_rounded(box_rect, theme.radius() * 0.8, BUTTON);
+                canvas.stroke_rounded(box_rect, theme.radius() * 0.8, BORDER);
+                let (text_area, arrow) = box_rect.split_right(theme.px(40.0));
+                let shown = fit_text(canvas, label, label, FONT_SANS_BOLD, theme.font_body(), text_area.w - theme.px(24.0));
+                canvas.text(
+                    &shown,
+                    text_area.inset_xy(theme.px(12.0), 0.0),
+                    FONT_SANS_BOLD,
+                    theme.font_body(),
+                    TEXT,
+                    Align::Left,
+                    VAlign::Middle,
+                );
+                canvas.text("▾", arrow, FONT_SANS_BOLD, theme.font_body(), TEXT_DIM, Align::Center, VAlign::Middle);
+                button(canvas, r.reset, "↺", false, INFO, &theme);
+                continue;
             } else if r.port.integer {
                 // -/+ stepper
-                let step = ((r.port.max - r.port.min) / 8.0).max(1.0).round();
-                let minus = RectF::new(r.lane.x, r.lane.y, theme.px(56.0), r.lane.h);
-                let plus = RectF::new(r.lane.right() - theme.px(56.0), r.lane.y, theme.px(56.0), r.lane.h);
+                let (minus, plus) = Self::stepper_buttons(&theme, r.lane);
                 button(canvas, minus, "−", false, INFO, &theme);
                 button(canvas, plus, "+", false, INFO, &theme);
                 let mid = RectF::new(minus.right(), r.lane.y, plus.x - minus.right(), r.lane.h);
                 canvas.text(&r.port.format_value(value), mid, FONT_SANS_BOLD, theme.font_body(), TEXT, Align::Center, VAlign::Middle);
-                let _ = step;
             } else {
                 // Slider: filled track + thumb
                 let lane = r.lane;
@@ -1679,7 +1876,7 @@ impl EditorOverlay {
         } else {
             (format!("{board} is unassigned — tap AUDITION to hear it; changes are saved on SAVE"), TEXT_DIM)
         };
-        let aud_btn = RectF::new(footer.right() - theme.px(160.0), footer.y + theme.px(4.0), theme.px(150.0), footer.h - theme.px(8.0));
+        let aud_btn = self.controls_audition_button(&theme);
         let msg_r = RectF::new(footer.x, footer.y, (aud_btn.x - footer.x - theme.px(8.0)).max(0.0), footer.h);
         canvas.text(&msg, msg_r, FONT_SANS_BOLD, theme.font_small(), colour, Align::Left, VAlign::Middle);
         let status = self.state.status.clone();
@@ -1693,6 +1890,31 @@ impl EditorOverlay {
             let err = fit_text(canvas, err, err, FONT_SANS_BOLD, theme.font_small(), msg_r.w);
             canvas.text(&err, msg_r, FONT_SANS_BOLD, theme.font_small(), WARN, Align::Left, VAlign::Middle);
         }
+        // Scroll indicator: when the plugin has more controls than fit on the
+        // screen (AMP-X has 14, only 6 fit), show a track + thumb on the right
+        // edge of the list so it is clear the list scrolls (drag anywhere
+        // outside a control row, or on the clipped strip below the last row).
+        let content_h = rows
+            .last()
+            .map(|r| r.row.bottom() - list.y + theme.gap())
+            .unwrap_or(list.h)
+            .max(list.h);
+        self.paint_scroll_thumb(canvas, list, content_h);
+    }
+
+    /// Track + thumb on the right edge of a scrollable list (drawn when the
+    /// content is taller than `list`)
+    fn paint_scroll_thumb(&self, canvas: &mut Canvas, list: RectF, content_h: f32) {
+        if content_h <= list.h {
+            return;
+        }
+        let theme = canvas.theme();
+        let track = RectF::new(list.right() + theme.px(4.0), list.y, theme.px(6.0), list.h);
+        canvas.fill_rounded(track, track.w / 2.0, RECESSED);
+        let thumb_h = (list.h * (list.h / content_h).clamp(0.0, 1.0)).max(theme.px(32.0)).min(list.h);
+        let t = (self.scroll / (content_h - list.h)).clamp(0.0, 1.0);
+        let thumb = RectF::new(track.x, track.y + (track.h - thumb_h) * t, track.w, thumb_h);
+        canvas.fill_rounded(thumb, track.w / 2.0, ACCENT);
     }
 
     fn paint_prompt(&mut self, canvas: &mut Canvas) {
@@ -1784,6 +2006,33 @@ impl EditorOverlay {
             }
         }
         button(canvas, none, "NO COLOUR", current.is_none(), INFO, &theme);
+    }
+
+    /// The named options of an enumeration control (`lv2:scalePoint`): the
+    /// label the web front end shows for each value; the current value is
+    /// highlighted, tapping a row selects it and returns to Controls
+    fn paint_pick_option(&mut self, canvas: &mut Canvas, board: &str, plugin: usize, port: &str) {
+        let theme = canvas.theme();
+        let body = self.body(&theme);
+        canvas.fill(body, BG);
+        let list = self.pick_list(&theme);
+        let row_h = theme.px(ROW_H);
+        let Some(p) = self.port_of(board, plugin, port) else {
+            canvas.text("Control not found", list, FONT_SANS_BOLD, theme.font_body(), TEXT_DIM, Align::Center, VAlign::Middle);
+            return;
+        };
+        let current = self.param_value(board, plugin, &p);
+        let mut y = list.y - self.scroll;
+        for sp in &p.scale_points {
+            if y + row_h > list.y && y < list.bottom() {
+                let row = RectF::new(list.x, y, list.w, row_h - theme.px(6.0));
+                let cur = (sp.value - p.clamp(current)).abs() < 0.5;
+                button(canvas, row.inset_xy(theme.px(2.0), theme.px(2.0)), &sp.label, cur, ACCENT, &theme);
+            }
+            y += row_h;
+        }
+        let content_h = p.scale_points.len() as f32 * row_h;
+        self.paint_scroll_thumb(canvas, list, content_h);
     }
 }
 
@@ -2129,6 +2378,324 @@ mod tests {
         let (_, back, ..) = ov.top_bar(&theme);
         tap(&mut ov, back.center_x(), back.center_y());
         assert_eq!(ov.screen, Screen::Boards);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A board with a 14-control plugin (like AMP-X / gx_amp): the controls
+    /// run past the bottom of the 1280x640 Controls screen
+    fn amp_fixture(name: &str) -> (PathBuf, String, String) {
+        let dir = temp_dir(name);
+        let host = fake_host();
+        let uri = "http://guitarix.sourceforge.net/plugins/gx_amp#GUITARIX";
+        let b = Board {
+            version: 1,
+            name: "AMP-X".into(),
+            colour: None,
+            plugins: vec![pedal_state::Plugin {
+                uri: uri.into(),
+                params: Default::default(),
+            }],
+            pipes: vec![],
+            volume: None,
+            extras: Default::default(),
+        };
+        pedal_state::save_board(&b, &dir).unwrap();
+        // The temp pedal declares 2 switches; AMP-X sits on switch 2
+        let a = pedal_state::SwitchAssignment {
+            version: 1,
+            slots: vec![
+                pedal_state::SwitchSlot { slot: 1, board: None },
+                pedal_state::SwitchSlot { slot: 2, board: Some("AMP-X".into()) },
+            ],
+        };
+        pedal_state::save_assignment(&a, &dir).unwrap();
+        (dir, host, uri.to_string())
+    }
+
+    fn amp_catalogue(uri: &str) -> crate::lv2::catalogue::Catalogue {
+        use crate::lv2::catalogue::{Catalogue, CataloguePlugin, Port, ScalePoint};
+        let port = |sym: &str, name: &str, min: f32, max: f32, default: f32, integer: bool, toggled: bool, sp: &[(f32, &str)]| Port {
+            symbol: sym.into(),
+            name: name.into(),
+            min,
+            max,
+            default,
+            integer,
+            toggled,
+            logarithmic: false,
+            units: String::new(),
+            scale_points: sp.iter().map(|(v, l)| ScalePoint { value: *v, label: (*l).into() }).collect(),
+        };
+        // A representative slice of the gx_amp.lv2 scale points (the labels
+        // the web front end shows)
+        let model_sp: Vec<(f32, &str)> = (0..=18)
+            .map(|v| {
+                let l = ["12ax7", "12AU7", "12AT7", "6DJ8", "6C16", "6V6", "12ax7 feedback", "12AU7 feedback",
+                         "12AT7 feedback", "6DJ8 feedback", "pre 12ax7/ master 6V6", "pre 12AU7/ master 6V6",
+                         "pre 12AT7/ master 6V6", "pre 6DJ8/ master 6V6", "pre 12ax7/ push-pull 6V6",
+                         "pre 12AU7/ push-pull 6V6", "pre 12AT7/ push pull 6V6", "pre 6DJ8/ push-pull 6V6", "--"][v];
+                (v as f32, l)
+            })
+            .collect();
+        let t_model_sp: Vec<(f32, &str)> = (0..=26)
+            .map(|v| {
+                let l = ["default", "Bassman Style", "Twin Reverb Style", "Princeton Style", "JCM-800 Style",
+                         "JCM-2000 Style", "M-Lead Style", "M2199 Style", "AC-30 Style", "Mesa Boogie Style",
+                         "SOL 100 Style", "JTM-45 Style", "AC-15 Style", "Peavey Style", "Ibanez Style",
+                         "Roland Style", "Ampeg Style", "Rev.Rocket Style", "MIG 100 H Style",
+                         "Triple Giant Style", "Trio Preamp Style", "Hughes&Kettner Style",
+                         "Fender Junior Style", "Fender Style", "Fender Deville Style", "Gibsen Style", "Off"][v];
+                (v as f32, l)
+            })
+            .collect();
+        let c_model_sp: Vec<(f32, &str)> = (0..=18)
+            .map(|v| {
+                let l = ["4x12", "2x12", "1x12", "4x10", "2x10", "HighGain Style", "Twin Style", "Bassman Style",
+                         "Marshall Style", "AC30 Style", "Princeton Style", "A2 Style", "1x15", "Mesa Style",
+                         "Briliant", "Vitalize", "Charisma", "1x8", "Off"][v];
+                (v as f32, l)
+            })
+            .collect();
+        Catalogue {
+            version: crate::lv2::catalogue::CACHE_VERSION,
+            plugins: vec![CataloguePlugin {
+                uri: uri.into(),
+                name: "GxAmplifier-X".into(),
+                author: "Guitarix".into(),
+                class: "Amp".into(),
+                category: "Amp".into(),
+                audio_in: 1,
+                audio_out: 1,
+                midi_in: 0,
+                midi_out: 0,
+                thumbnail: String::new(),
+                ports: vec![
+                    port("MasterGain", "MasterGain", -20.0, 20.0, 0.0, false, false, &[]),
+                    port("PreGain", "PreGain", -20.0, 20.0, 0.0, false, false, &[]),
+                    port("Distortion", "Distortion", 1.0, 100.0, 20.0, false, false, &[]),
+                    port("Drive", "Drive", 0.01, 1.0, 0.25, false, false, &[]),
+                    port("Middle", "Middle", 0.0, 1.0, 0.5, false, false, &[]),
+                    port("Bass", "Bass", 0.0, 1.0, 0.5, false, false, &[]),
+                    port("Treble", "Treble", 0.0, 1.0, 0.5, false, false, &[]),
+                    port("Cabinet", "Cabinet", 1.0, 20.0, 10.0, false, false, &[]),
+                    port("Presence", "Presence", 0.0, 10.0, 5.0, false, false, &[]),
+                    port("model", "Model", 0.0, 18.0, 0.0, true, false, &model_sp),
+                    port("t_model", "Tonestack Model", 0.0, 26.0, 1.0, true, false, &t_model_sp),
+                    port("c_model", "Cab Model", 0.0, 18.0, 0.0, true, false, &c_model_sp),
+                    port("BYPASS", "BYPASS", 0.0, 1.0, 1.0, false, true, &[]),
+                    port("HIGHGAIN", "HIGHGAIN", 0.0, 1.0, 0.0, false, true, &[]),
+                ],
+            }],
+        }
+    }
+
+    fn amp_overlay(name: &str) -> (EditorOverlay, PathBuf, String) {
+        let (dir, host, uri) = amp_fixture(name);
+        let mut state = EditorState::load(&dir, &host);
+        state.catalogue.set_ready(amp_catalogue(&uri));
+        let mut ov = EditorOverlay::new(RectF::new(0.0, 0.0, 1280.0, 640.0), state);
+        ov.open();
+        // `open()` calls `catalogue.ensure_loaded(false)`, which replaces a
+        // Ready catalogue with the on-disk cache when there is one; put the
+        // fixture back so the test does not depend on the machine's cache
+        ov.state.catalogue.set_ready(amp_catalogue(&uri));
+        ov.screen = Screen::Controls { board: "AMP-X".into(), plugin: 0 };
+        ov.state.open_controls("AMP-X", 0);
+        settle(&mut ov);
+        (ov, dir, host)
+    }
+
+    #[test]
+    fn controls_screen_lists_every_port_and_scrolls_to_the_last() {
+        let (mut ov, dir, _host) = amp_overlay("controls-scroll");
+        let theme = Theme::new(1280, 640);
+        let (list, rows) = ov.control_rows(&theme, "AMP-X", 0);
+        // Local editor order: BYPASS first, then the rest; nothing dropped
+        let names: Vec<&str> = rows.iter().map(|r| r.port.symbol.as_str()).collect();
+        assert_eq!(rows.len(), 14, "{names:?}");
+        for want in [
+            "BYPASS", "MasterGain", "PreGain", "Distortion", "Drive", "Middle", "Bass", "Treble",
+            "Cabinet", "Presence", "model", "t_model", "c_model", "HIGHGAIN",
+        ] {
+            assert!(names.contains(&want), "missing {want} in {names:?}");
+        }
+        assert_eq!(names[0], "BYPASS");
+        // At scroll 0 the last rows are below the visible list (that is what
+        // made them look "missing"), and max_scroll brings the last one in.
+        let last = rows.last().unwrap();
+        assert!(last.row.bottom() > list.bottom(), "AMP-X's last row is off-screen at scroll 0");
+        let max = ov.max_scroll(&theme);
+        assert!(max > 0.0, "the Controls screen must scroll (max {max})");
+        // The maximum must not shrink as the list scrolls: drag in small
+        // steps (as a finger does) all the way down and the last row
+        // (HIGHGAIN) must end up fully inside the list (the first version
+        // computed the content height from the scrolled row rects and
+        // stopped around half way, hiding Tonestack Model / Cab Model /
+        // HIGHGAIN)
+        let start = list.bottom() - theme.px(4.0);
+        ov.on_pointer(PointerEvent { kind: MouseEventType::Down, x: 30.0, y: start });
+        let mut y = start;
+        for _ in 0..30 {
+            y -= 20.0;
+            ov.on_pointer(PointerEvent { kind: MouseEventType::Move, x: 30.0, y });
+        }
+        ov.on_pointer(PointerEvent { kind: MouseEventType::Up, x: 30.0, y });
+        assert_eq!(ov.scroll, max, "a long drag reaches the full max scroll");
+        let (list, rows) = ov.control_rows(&theme, "AMP-X", 0);
+        let last = rows.last().unwrap();
+        assert_eq!(last.port.symbol, "HIGHGAIN");
+        assert!(last.row.y >= list.y && last.row.bottom() <= list.bottom() + 1.0,
+            "at max scroll the last row is inside the list: {:?} vs {:?}", last.row, list);
+        // the whole bottom group is visible there (Treble is the top row and
+        // is clipped a little at the list's top edge, the rest is whole)
+        for sym in ["Treble", "Cabinet", "Presence", "model", "t_model", "c_model", "HIGHGAIN"] {
+            let r = rows.iter().find(|r| r.port.symbol == sym).unwrap();
+            assert!(r.row.bottom() > list.y && r.row.y < list.bottom(),
+                "{sym} is visible at max scroll: {:?} vs {:?}", r.row, list);
+            if sym != "Treble" {
+                assert!(r.row.y >= list.y && r.row.bottom() <= list.bottom() + 1.0,
+                    "{sym} is fully visible at max scroll: {:?} vs {:?}", r.row, list);
+            }
+        }
+        // and the first row is now above the list
+        assert!(rows[0].row.bottom() <= list.y, "scrolled past the first row");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn taps_on_offscreen_rows_and_the_footer_band_do_not_hit_invisible_controls() {
+        let (mut ov, dir, _host) = amp_overlay("controls-hidden-tap");
+        let theme = Theme::new(1280, 640);
+        let (list, _) = ov.control_rows(&theme, "AMP-X", 0);
+        // Press on the clipped strip between the last visible row and the
+        // footer (where Treble/HIGHGAIN rows are laid out but painted away)
+        let y = list.bottom() + theme.px(12.0);
+        ov.on_pointer(PointerEvent { kind: MouseEventType::Down, x: 600.0, y });
+        // No parameter may have changed (it used to start a Treble drag and
+        // write a new value from qzn3t's persisted params)
+        assert!(
+            ov.state.board("AMP-X").unwrap().plugins[0].params.is_empty(),
+            "invisible row was hit: {:?}",
+            ov.state.board("AMP-X").unwrap().plugins[0].params
+        );
+        // The press on the empty strip starts a scroll drag instead: moving
+        // it scrolls the list
+        match &ov.drag {
+            Some(Drag::Scroll { start_y, start_scroll }) => {
+                let (sy, sc) = (*start_y, *start_scroll);
+                assert_eq!((sy, sc), (y, 0.0));
+            }
+            _ => panic!("expected a scroll drag, got {:?}", ov.drag),
+        }
+        ov.on_pointer(PointerEvent { kind: MouseEventType::Move, x: 600.0, y: y - 60.0 });
+        assert!(ov.scroll > 0.0, "dragging up scrolled the list (scroll={})", ov.scroll);
+        ov.on_pointer(PointerEvent { kind: MouseEventType::Up, x: 600.0, y: y - 60.0 });
+        assert!(ov.drag.is_none());
+        ov.scroll = 0.0;
+
+        // The footer AUDITION button toggles the edit bus (it had no hit
+        // test at all, so the button did nothing).  Opening Controls already
+        // auditions the board (`open_controls`): the first tap turns it off,
+        // the second on again.
+        let aud = ov.controls_audition_button(&theme);
+        assert_eq!(ov.state.edit_bus.as_deref(), Some("AMP-X"));
+        tap(&mut ov, aud.center_x(), aud.center_y());
+        settle(&mut ov);
+        assert_eq!(ov.state.edit_bus, None);
+        tap(&mut ov, aud.center_x(), aud.center_y());
+        settle(&mut ov);
+        assert_eq!(ov.state.edit_bus.as_deref(), Some("AMP-X"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn toggles_flip_and_named_enums_offer_a_pick_list() {
+        let (mut ov, dir, _host) = amp_overlay("controls-enum");
+        let theme = Theme::new(1280, 640);
+        // Scroll to the bottom so the enum rows (model/t_model/c_model) and
+        // HIGHGAIN are on screen
+        ov.scroll = ov.max_scroll(&theme);
+        let (_, rows) = ov.control_rows(&theme, "AMP-X", 0);
+        let find = |sym: &str| rows.iter().position(|r| r.port.symbol == sym).unwrap();
+
+        // HIGHGAIN is a toggle: tapping it flips 0 -> 1
+        let hg = &rows[find("HIGHGAIN")];
+        assert!(hg.port.toggled);
+        tap(&mut ov, hg.row.x + theme.px(30.0), hg.row.center_y());
+        assert_eq!(ov.state.board("AMP-X").unwrap().plugins[0].params.get("HIGHGAIN"), Some(&1.0));
+        tap(&mut ov, hg.row.x + theme.px(30.0), hg.row.center_y());
+        assert_eq!(ov.state.board("AMP-X").unwrap().plugins[0].params.get("HIGHGAIN"), Some(&0.0));
+
+        // The names are the lv2:name the web front end shows
+        let port = |sym: &str| rows[find(sym)].port.clone();
+        assert_eq!(port("model").name, "Model");
+        assert_eq!(port("t_model").name, "Tonestack Model");
+        assert_eq!(port("c_model").name, "Cab Model");
+        assert_eq!(port("HIGHGAIN").name, "HIGHGAIN");
+        assert_eq!(port("Cabinet").name, "Cabinet");
+        assert_eq!(port("Presence").name, "Presence");
+
+        // Model is an enumeration 0..18 with named options: the row shows
+        // the option label ("12ax7") and a tap opens the pick list, not a
+        // numeric stepper
+        let m = &rows[find("model")];
+        assert!(m.port.is_enum());
+        assert_eq!(m.port.option_label(0.0), Some("12ax7"));
+        assert_eq!(m.port.option_label(18.0), Some("--"));
+        let scroll_before = ov.scroll;
+        tap(&mut ov, m.lane.center_x(), m.lane.center_y());
+        assert!(
+            matches!(&ov.screen, Screen::PickOption { board, plugin, port } if board == "AMP-X" && *plugin == 0 && port == "model"),
+            "{:?}", ov.screen
+        );
+        // The pick list shows the named options in value order; tapping
+        // "12AU7" (value 1) selects it and returns to Controls at the same
+        // scroll position
+        let list = ov.pick_list(&theme);
+        let row_h = theme.px(ROW_H);
+        let sp = ov.port_of("AMP-X", 0, "model").unwrap();
+        assert_eq!(sp.scale_points.len(), 19);
+        let idx = sp.scale_points.iter().position(|s| s.label == "12AU7").unwrap();
+        assert_eq!(sp.scale_points[idx].value, 1.0);
+        let row_y = list.y + idx as f32 * row_h;
+        tap(&mut ov, list.x + 40.0, row_y + (row_h - theme.px(6.0)) / 2.0);
+        assert_eq!(ov.screen, Screen::Controls { board: "AMP-X".into(), plugin: 0 });
+        assert_eq!(ov.scroll, scroll_before, "returns to the same scroll position");
+        assert_eq!(ov.state.board("AMP-X").unwrap().plugins[0].params.get("model"), Some(&1.0));
+
+        // Tonestack Model: the label of value 1 is "Bassman Style" and the
+        // list has 27 named entries; selecting "Off" (26) sets 26
+        let t = &rows[find("t_model")];
+        assert!(t.port.is_enum());
+        assert_eq!(t.port.option_label(1.0), Some("Bassman Style"));
+        tap(&mut ov, t.lane.center_x(), t.lane.center_y());
+        assert!(matches!(&ov.screen, Screen::PickOption { port, .. } if port == "t_model"), "{:?}", ov.screen);
+        // "Off" is the last option (y beyond the visible list): scroll the
+        // picker to the bottom (27 rows at 70 px = 1890 px) and tap it
+        let max = ov.max_scroll(&theme);
+        assert!(max > 0.0, "27 options need scrolling (max {max})");
+        ov.scroll = max;
+        let list = ov.pick_list(&theme);
+        let sp = ov.port_of("AMP-X", 0, "t_model").unwrap();
+        let idx = sp.scale_points.iter().position(|s| s.label == "Off").unwrap();
+        assert_eq!(idx, 26);
+        let row_y = list.y - ov.scroll + idx as f32 * row_h;
+        assert!(row_y >= list.y && row_y + row_h <= list.bottom() + 1.0, "{row_y} {list:?}");
+        tap(&mut ov, list.x + 40.0, row_y + (row_h - theme.px(6.0)) / 2.0);
+        assert_eq!(ov.state.board("AMP-X").unwrap().plugins[0].params.get("t_model"), Some(&26.0));
+        assert_eq!(ov.screen, Screen::Controls { board: "AMP-X".into(), plugin: 0 });
+
+        // BACK from the pick list returns to Controls without changing the
+        // value; the Cab Model picker lists the cabinet names ("4x12", …)
+        let c = &rows[find("c_model")];
+        assert!(c.port.is_enum());
+        assert_eq!(c.port.option_label(5.0), Some("HighGain Style"));
+        tap(&mut ov, c.lane.center_x(), c.lane.center_y());
+        assert!(matches!(&ov.screen, Screen::PickOption { port, .. } if port == "c_model"), "{:?}", ov.screen);
+        let (_, back, ..) = ov.top_bar(&theme);
+        tap(&mut ov, back.center_x(), back.center_y());
+        assert_eq!(ov.screen, Screen::Controls { board: "AMP-X".into(), plugin: 0 });
+        assert_eq!(ov.state.board("AMP-X").unwrap().plugins[0].params.get("c_model"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

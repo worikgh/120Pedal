@@ -264,6 +264,12 @@ struct CmdArgs {
 
     #[arg(
         long,
+        help = "With --screenshot: scroll the editor list (Controls) down by this many pixels"
+    )]
+    pub edit_scroll: Option<f32>,
+
+    #[arg(
+        long,
         help = "Catalogue JSON file to use instead of the scan/cache (for screenshots and tests)"
     )]
     pub catalogue: Option<PathBuf>,
@@ -837,6 +843,9 @@ fn inner_main() -> Result<(), Box<dyn Error>> {
                 };
                 editor_overlay.state.open_controls(board, idx);
             }
+        }
+        if let Some(px) = args.edit_scroll {
+            editor_overlay.set_scroll(px);
         }
     }
     scene.add_overlay(vec![Box::new(editor_overlay)]);

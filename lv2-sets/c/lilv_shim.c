@@ -128,6 +128,61 @@ static const char *category_from_class(const LilvPluginClass *cls) {
     return "Other";
 }
 
+/* One lv2:scalePoint (enumeration option): the value and its label */
+typedef struct {
+    double value;
+    char *label;
+} scale_point_t;
+
+static int compare_scale_points(const void *a, const void *b) {
+    const scale_point_t *sa = (const scale_point_t *)a;
+    const scale_point_t *sb = (const scale_point_t *)b;
+    if (sa->value < sb->value) return -1;
+    if (sa->value > sb->value) return 1;
+    return 0;
+}
+
+/* Print the scale points of a port, sorted by value:
+ *   "scalePoints":[{"value":0,"label":"12ax7"},...]   ([] when none)
+ * The labels are the names the web front end (mod-ui) shows for the
+ * enumeration options (gx_amp's Model / Tonestack Model / Cab Model). */
+static void print_scale_points(FILE *f, const LilvPlugin *plugin, const LilvPort *port) {
+    fputs("\"scalePoints\":[", f);
+    LilvScalePoints *points = lilv_port_get_scale_points(plugin, port);
+    if (points) {
+        const uint32_t n = lilv_scale_points_size(points);
+        scale_point_t *arr = n ? calloc(n, sizeof(scale_point_t)) : NULL;
+        uint32_t count = 0;
+        if (arr) {
+            LILV_FOREACH(scale_points, it, points) {
+                const LilvScalePoint *pt = lilv_scale_points_get(points, it);
+                const LilvNode *vnode = lilv_scale_point_get_value(pt);
+                const LilvNode *lnode = lilv_scale_point_get_label(pt);
+                if (!vnode || !lnode) continue;
+                double v = (lilv_node_is_float(vnode) || lilv_node_is_int(vnode))
+                               ? lilv_node_as_float(vnode)
+                               : 0.0;
+                arr[count].value = v;
+                arr[count].label = node_string(lnode);
+                count++;
+            }
+            qsort(arr, count, sizeof(scale_point_t), compare_scale_points);
+            for (uint32_t i = 0; i < count; i++) {
+                if (i) fputc(',', f);
+                fputs("{\"value\":", f);
+                print_number(f, arr[i].value);
+                fputs(",\"label\":", f);
+                print_json_string(f, arr[i].label ? arr[i].label : "");
+                fputc('}', f);
+                free(arr[i].label);
+            }
+            free(arr);
+        }
+        lilv_scale_points_free(points);
+    }
+    fputc(']', f);
+}
+
 static void print_ports(const LilvPlugin *plugin, const LilvNode *lv2_ControlPort,
                         const LilvNode *lv2_InputPort, const LilvNode *lv2_OutputPort,
                         const LilvNode *lv2_toggled, const LilvNode *lv2_integer,
@@ -146,9 +201,15 @@ static void print_ports(const LilvPlugin *plugin, const LilvNode *lv2_ControlPor
         char *name = node_string(lilv_port_get_name(plugin, port));
         LilvNode *def = NULL, *mn = NULL, *mx = NULL;
         lilv_port_get_range(plugin, port, &def, &mn, &mx);
-        double dv = (def && lilv_node_is_float(def)) ? lilv_node_as_float(def) : 0.0;
-        double minv = (mn && lilv_node_is_float(mn)) ? lilv_node_as_float(mn) : 0.0;
-        double maxv = (mx && lilv_node_is_float(mx)) ? lilv_node_as_float(mx) : 1.0;
+        /* min/max/default can be integer literals (lv2:integer ports such as
+         * gx_amp's `model` 0..18), not only float literals; lilv_node_as_float
+         * accepts both (see lilv.h) while lilv_node_is_float is false for an
+         * int.  Accepting ints too keeps the real range: the old code fell
+         * back to max 1 and the UI showed a 0/1 stepper instead of the
+         * enumeration. */
+        double dv = (def && (lilv_node_is_float(def) || lilv_node_is_int(def))) ? lilv_node_as_float(def) : 0.0;
+        double minv = (mn && (lilv_node_is_float(mn) || lilv_node_is_int(mn))) ? lilv_node_as_float(mn) : 0.0;
+        double maxv = (mx && (lilv_node_is_float(mx) || lilv_node_is_int(mx))) ? lilv_node_as_float(mx) : 1.0;
         if (maxv <= minv) maxv = minv + 1.0;
         if (dv < minv) dv = minv;
         if (dv > maxv) dv = maxv;
@@ -163,7 +224,9 @@ static void print_ports(const LilvPlugin *plugin, const LilvNode *lv2_ControlPor
         fputs("\"integer\":", f); fputs(lilv_port_has_property(plugin, port, lv2_integer) ? "true" : "false", f); fputc(',', f);
         fputs("\"toggled\":", f); fputs(lilv_port_has_property(plugin, port, lv2_toggled) ? "true" : "false", f); fputc(',', f);
         fputs("\"logarithmic\":", f); fputs(lilv_port_has_property(plugin, port, lv2_logarithmic) ? "true" : "false", f); fputc(',', f);
-        fputs("\"units\":", f); print_json_string(f, units_s ? units_s : ""); fputc('}', f);
+        fputs("\"units\":", f); print_json_string(f, units_s ? units_s : ""); fputc(',', f);
+        print_scale_points(f, plugin, port);
+        fputc('}', f);
         if (def) lilv_node_free(def);
         if (mn) lilv_node_free(mn);
         if (mx) lilv_node_free(mx);

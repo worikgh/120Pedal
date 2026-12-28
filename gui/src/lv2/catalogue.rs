@@ -12,6 +12,15 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 
+/// One named value of an LV2 enumeration port (`lv2:scalePoint`): the value
+/// and the label the web front end (mod-ui) shows for it
+#[derive(Serialize, Clone, Deserialize, Debug, PartialEq)]
+pub struct ScalePoint {
+    pub value: f32,
+    #[serde(default)]
+    pub label: String,
+}
+
 /// One LV2 control input port
 #[derive(Serialize, Clone, Deserialize, Debug, PartialEq)]
 pub struct Port {
@@ -31,6 +40,11 @@ pub struct Port {
     pub logarithmic: bool,
     #[serde(default)]
     pub units: String,
+    /// Enumeration options (empty for a plain numeric control).  A port with
+    /// scale points is shown as a named-choice list (gx_amp's Model 0..18,
+    /// Tonestack Model 0..26, Cab Model 0..18)
+    #[serde(rename = "scalePoints", default)]
+    pub scale_points: Vec<ScalePoint>,
 }
 
 fn one() -> f32 {
@@ -42,6 +56,30 @@ impl Port {
     pub fn is_bypass(&self) -> bool {
         let s = self.symbol.trim_start_matches(':').to_ascii_uppercase();
         s == "BYPASS"
+    }
+
+    /// True when the port is an enumeration with named options: the
+    /// Controls screen shows the option's label and a pick list instead of
+    /// a numeric stepper (unless it is a toggle, handled earlier)
+    pub fn is_enum(&self) -> bool {
+        !self.toggled && self.scale_points.len() >= 2
+    }
+
+    /// The label of the option nearest to `value`, or None for a plain
+    /// numeric port
+    pub fn option_label(&self, value: f32) -> Option<&str> {
+        if !self.is_enum() {
+            return None;
+        }
+        let best = self
+            .scale_points
+            .iter()
+            .min_by(|a, b| {
+                (a.value - value)
+                    .abs()
+                    .total_cmp(&(b.value - value).abs())
+            })?;
+        Some(best.label.as_str())
     }
 
     /// Clamp and snap a value to this port's range (integers snap to whole
@@ -150,9 +188,23 @@ impl CataloguePlugin {
     }
 }
 
-/// The whole catalogue (`{"plugins": [...]}` on disk)
+/// Cache format version: bump when the scan output changes meaning so an old
+/// `lv2-catalogue.json` is rescanned instead of trusted.
+///
+/// 2: `lilv_shim.c` reads integer-typed `lv2:minimum`/`lv2:maximum` (e.g.
+/// gx_amp's `model` 0..18); version 1 caches had `max: 1` for every
+/// integer/enumeration port (the shim only accepted float literals).
+/// 3: ports carry `scalePoints` (the named enumeration options) so the
+/// Controls screen can show "12ax7" / "Bassman Style" / "4x12" and pick from
+/// a list.  (3 was briefly written with the field named `scale_points` before
+/// the `scalePoints` rename, so 4 re-scans those.)
+pub const CACHE_VERSION: u32 = 4;
+
+/// The whole catalogue (`{"version": 4, "plugins": [...]}` on disk)
 #[derive(Serialize, Clone, Deserialize, Debug, Default, PartialEq)]
 pub struct Catalogue {
+    #[serde(default)]
+    pub version: u32,
     #[serde(default)]
     pub plugins: Vec<CataloguePlugin>,
 }
@@ -219,10 +271,12 @@ pub fn cache_path() -> PathBuf {
     base.join("lv2-catalogue.json")
 }
 
-/// Read the cached catalogue if present
+/// Read the cached catalogue if present.  A cache written by an older scan
+/// (`version` missing or different) is ignored so the caller rescans it.
 pub fn load_cache() -> Option<Catalogue> {
     let text = fs::read_to_string(cache_path()).ok()?;
-    serde_json::from_str(&text).ok()
+    let cat: Catalogue = serde_json::from_str(&text).ok()?;
+    (cat.version == CACHE_VERSION).then_some(cat)
 }
 
 /// Parse a catalogue JSON document
@@ -266,7 +320,8 @@ pub fn scan_blocking() -> Result<Catalogue, String> {
 
 /// Scan and write the cache file (best effort)
 pub fn scan_and_cache() -> Result<Catalogue, String> {
-    let catalogue = scan_blocking()?;
+    let mut catalogue = scan_blocking()?;
+    catalogue.version = CACHE_VERSION;
     if let Some(parent) = cache_path().parent() {
         let _ = fs::create_dir_all(parent);
     }
@@ -312,6 +367,13 @@ impl CatalogueLoader {
     /// runs a new scan in the background.
     pub fn ensure_loaded(&mut self, rescan: bool) {
         if self.rx.is_some() {
+            return;
+        }
+        // Already loaded (from the cache, a scan, or an explicit
+        // `set_ready` fixture/`--catalogue`): nothing to do.  Without this
+        // `EditorOverlay::open()` replaced a Ready catalogue with the
+        // on-disk cache (or started a scan) and threw the loaded data away.
+        if !rescan && matches!(self.state, CatalogueState::Ready(_)) {
             return;
         }
         if !rescan {
@@ -416,6 +478,7 @@ mod tests {
                 toggled: false,
                 logarithmic: false,
                 units: String::new(),
+                scale_points: vec![],
             }],
         }
     }
@@ -434,8 +497,36 @@ mod tests {
     }
 
     #[test]
+    fn parses_scale_points_and_names_the_option() {
+        // gx_amp's Model port as the shim now emits it: named options sorted
+        // by value
+        let json = r#"{"version":3,"plugins":[{"uri":"http://x/amp","name":"Amp","ports":[{"symbol":"model","name":"Model","min":0,"max":18,"default":0,"integer":true,"toggled":false,"logarithmic":false,"units":"","scalePoints":[{"value":0,"label":"12ax7"},{"value":1,"label":"12AU7"},{"value":18,"label":"--"}]}]}]}"#;
+        let cat = parse_catalogue(json).unwrap();
+        let p = &cat.plugins[0].ports[0];
+        assert!(p.is_enum());
+        assert_eq!(p.option_label(0.0), Some("12ax7"));
+        assert_eq!(p.option_label(1.0), Some("12AU7"));
+        assert_eq!(p.option_label(18.0), Some("--"));
+        // nearest option for a rounded value
+        assert_eq!(p.option_label(17.6), Some("--"));
+        // a toggle is a switch even when scale points exist
+        let tout = Port { toggled: true, ..p.clone() };
+        assert!(!tout.is_enum());
+        // a plain slider has no option label
+        let gain = Port { symbol: "GAIN".into(), name: "Gain".into(), scale_points: vec![], ..p.clone() };
+        assert!(!gain.is_enum());
+        assert_eq!(gain.option_label(0.5), None);
+        // an old cache without scalePoints still parses (empty list)
+        let old = r#"{"plugins":[{"uri":"http://x/a","name":"A","ports":[{"symbol":"model","name":"Model","min":0,"max":18,"default":0,"integer":true}]}]}"#;
+        let cat = parse_catalogue(old).unwrap();
+        assert!(cat.plugins[0].ports[0].scale_points.is_empty());
+        assert!(!cat.plugins[0].ports[0].is_enum());
+    }
+
+    #[test]
     fn search_and_chips() {
         let cat = Catalogue {
+            version: CACHE_VERSION,
             plugins: vec![
                 plugin("http://x/a", "Alpha Delay", "Delay"),
                 plugin("http://x/b", "Beta Fuzz", "Distortion"),
@@ -465,6 +556,7 @@ mod tests {
             toggled: false,
             logarithmic: false,
             units: "dB".into(),
+            scale_points: vec![],
         };
         assert!((p.pos_to_value(0.0) + 20.0).abs() < 1e-4);
         assert!((p.pos_to_value(1.0) - 20.0).abs() < 1e-4);
@@ -491,8 +583,13 @@ mod tests {
         assert!(Port { symbol: ":bypass".into(), ..p }.is_bypass());
     }
 
+    /// Tests that point `QZN3T_CACHE_DIR` at a temp dir must not run in
+    /// parallel (they share the process environment)
+    static CACHE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn scan_finds_the_installed_plugins_and_caches() {
+        let _guard = CACHE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("qzn3t-cat-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -513,6 +610,80 @@ mod tests {
                 assert!(symbols.contains(&s), "missing {s} in {symbols:?}");
             }
         }
+        // Integer-typed ranges (`lv2:integer`, e.g. gx_amp's `model` 0..18)
+        // are read from the TTL as integer literals: the scan must report the
+        // real max, not the old fallback 1.
+        if let Some(p) = cat.find("http://guitarix.sourceforge.net/plugins/gx_amp#GUITARIX") {
+            let port = |sym: &str| p.ports.iter().find(|x| x.symbol == sym).unwrap_or_else(|| panic!("missing {sym}"));
+            assert_eq!((port("model").min, port("model").max), (0.0, 18.0));
+            assert_eq!((port("t_model").min, port("t_model").max), (0.0, 26.0));
+            assert_eq!((port("c_model").min, port("c_model").max), (0.0, 18.0));
+            assert!(port("model").integer);
+            assert!(port("HIGHGAIN").toggled);
+            // the named enumeration options come from lv2:scalePoint, sorted
+            // by value (the labels the web front end shows)
+            let model = port("model");
+            assert!(model.is_enum());
+            assert_eq!(model.scale_points.len(), 19);
+            assert_eq!(model.scale_points[0].label, "12ax7");
+            assert_eq!(model.scale_points[18].label, "--");
+            assert_eq!(model.option_label(0.0), Some("12ax7"));
+            let t = port("t_model");
+            assert_eq!(t.scale_points.len(), 27);
+            assert_eq!(t.option_label(1.0), Some("Bassman Style"));
+            let c = port("c_model");
+            assert_eq!(c.scale_points.len(), 19);
+            assert_eq!(c.option_label(0.0), Some("4x12"));
+            assert_eq!(c.option_label(5.0), Some("HighGain Style"));
+            assert!(port("Cabinet").scale_points.is_empty());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_cache_without_the_version_is_ignored() {
+        let _guard = CACHE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("qzn3t-cat-ver-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        unsafe { std::env::set_var("QZN3T_CACHE_DIR", &dir) };
+        // an old (Dec 26) cache: no version field, model max wrong
+        let old = r#"{"plugins":[{"uri":"http://x/a","name":"A","ports":[{"symbol":"model","name":"Model","min":0,"max":1,"default":0,"integer":true}]}]}"#;
+        fs::write(cache_path(), old).unwrap();
+        assert!(load_cache().is_none(), "an unversioned cache must be ignored");
+        let mut fresh: Catalogue = parse_catalogue(old).unwrap();
+        fresh.version = CACHE_VERSION;
+        fs::write(cache_path(), serde_json::to_string(&fresh).unwrap()).unwrap();
+        assert!(load_cache().is_some(), "the current cache is read");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_loaded_keeps_an_already_ready_catalogue() {
+        let _guard = CACHE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("qzn3t-cat-ready-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        unsafe { std::env::set_var("QZN3T_CACHE_DIR", &dir) };
+        // a cache with another plugin on disk must not replace a Ready
+        // catalogue (e.g. a `--catalogue` fixture or a finished scan):
+        // EditorOverlay::open() calls ensure_loaded(false)
+        let cached = r#"{"version":4,"plugins":[{"uri":"http://x/other","name":"Other","ports":[]}]}"#;
+        fs::write(cache_path(), cached).unwrap();
+        let mut loader = CatalogueLoader::new();
+        let fixture: Catalogue = parse_catalogue(
+            r#"{"version":4,"plugins":[{"uri":"http://x/fixture","name":"Fixture","ports":[]}]}"#,
+        )
+        .unwrap();
+        loader.set_ready(fixture);
+        loader.ensure_loaded(false);
+        let cat = loader.catalogue().expect("still Ready");
+        assert_eq!(cat.plugins.len(), 1);
+        assert_eq!(cat.plugins[0].uri, "http://x/fixture", "the fixture was kept, not the cache");
+        // an Idle loader does read the cache
+        let mut idle = CatalogueLoader::new();
+        idle.ensure_loaded(false);
+        assert_eq!(idle.catalogue().unwrap().plugins[0].uri, "http://x/other");
         let _ = fs::remove_dir_all(&dir);
     }
 }
