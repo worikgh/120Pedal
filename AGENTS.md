@@ -320,11 +320,27 @@ file current when behaviour changes.)
 
 ## Settings overlay (`gui/src/settings.rs`)
 
-- Master volume, brightness (sysfs backlight), tuner toggle, **Hotspot** toggle
+- Master volume, brightness (sysfs backlight), tuner toggle, **Headphones**
+  toggle (headphones icon + "Headphones" label), **Hotspot** toggle
   + password, restart MIDI driver, Close.  Settings persist in
   `PEDALS/.settings` (JSON; written 0600 since it holds the hotspot password;
   keys: `master`, `tuner_enabled`, `brightness`, `hotspot`,
-  `hotspot_password`).
+  `hotspot_password`, `headphones`).
+- **Headphones** (`settings.headphones`, default off): the mixer is mono
+  (`qzn3t_mixer:output_1` → `system:playback_1`, wired by `cfgEffects`), so
+  with headphones plugged in the sound is only on the left.  The switch adds
+  the second channel link `jack_connect qzn3t_mixer:output_1
+  system:playback_2` (`HEADPHONES_SOURCE` / `HEADPHONES_SECOND`), and
+  `jack_disconnect` when switched off (a disconnect of an absent link —
+  "already disconnected?" exit 1 — counts as success).  It runs on a worker
+  thread (`set_headphones` / `start_headphones_link`, `headphones_busy`,
+  `headphones_error` shown next to the toggle); `$QZN3T_JACK_CONNECT` /
+  `$QZN3T_JACK_DISCONNECT` override the programs (tests use fake scripts).
+  `apply_saved_headphones()` re-applies `"headphones":true` at start-up
+  (after the mode command has started the mixer) and again whenever
+  `live_epoch` increments (a Live mode switch restarts the mixer and drops
+  the link).  The panel got taller (`0.86` of the screen, max 600 px) to fit
+  the extra row.
 - Hotspot: SSID is fixed `120Pedal` (`HOTSPOT_SSID`); the WPA2 passphrase is
   `hotspot_password` (8..=63 printable chars, default `120pedal`).  Turning
   it on/off runs on a worker thread (`SettingsState::set_hotspot` →

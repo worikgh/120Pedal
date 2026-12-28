@@ -37,6 +37,11 @@ pub const HOTSPOT_DEFAULT_PASSWORD: &str = "120pedal";
 /// NetworkManager connection profile the hotspot is started with
 pub const HOTSPOT_CONNECTION: &str = "120Pedal";
 
+/// Headphones mode JACK ports: the mixer's single mono output and the second
+/// playback channel (left is wired by `cfgEffects`)
+pub const HEADPHONES_SOURCE: &str = "qzn3t_mixer:output_1";
+pub const HEADPHONES_SECOND: &str = "system:playback_2";
+
 /// WPA2 passphrase length limits
 pub const PASSWORD_MIN: usize = 8;
 pub const PASSWORD_MAX: usize = 63;
@@ -65,6 +70,12 @@ pub struct Settings {
     /// WPA2 passphrase for the hotspot (8..=63 characters; the SSID is
     /// fixed at `HOTSPOT_SSID`).
     pub hotspot_password: String,
+    /// Headphones mode: the mixer's output is sent to both playback
+    /// channels (`system:playback_1` and `system:playback_2`), so a mono
+    /// signal is heard on both ears when headphones are plugged in.  The
+    /// second connection is made/taken away with `jack_connect` /
+    /// `jack_disconnect` and re-applied after a mixer restart.
+    pub headphones: bool,
 }
 
 impl Default for Settings {
@@ -75,6 +86,7 @@ impl Default for Settings {
             brightness: None,
             hotspot: false,
             hotspot_password: HOTSPOT_DEFAULT_PASSWORD.to_string(),
+            headphones: false,
         }
     }
 }
@@ -101,9 +113,10 @@ impl Settings {
             json.push_str(&format!(",\"brightness\":{b}"));
         }
         json.push_str(&format!(
-            ",\"hotspot\":{},\"hotspot_password\":{}}}",
+            ",\"hotspot\":{},\"hotspot_password\":{},\"headphones\":{}}}",
             self.hotspot,
             json_string(&self.hotspot_password),
+            self.headphones,
         ));
         let path = pedal_dir.join(SETTINGS_FILE);
         if let Err(e) = std::fs::write(&path, &json) {
@@ -263,6 +276,17 @@ pub fn parse_settings(text: &str) -> Result<Settings, String> {
                 }
                 settings.hotspot_password = pw;
             }
+            "headphones" => {
+                settings.headphones = match value {
+                    "true" => true,
+                    "false" => false,
+                    _ => {
+                        return Err(format!(
+                            "headphones must be true or false, got {value:?}"
+                        ));
+                    }
+                };
+            }
             other => return Err(format!("unknown setting {other:?}")),
         }
     }
@@ -305,6 +329,16 @@ pub struct SettingsState {
     /// refreshed while the overlay is open
     pub net_addresses: Vec<(String, String)>,
     net_addresses_at: Option<Instant>,
+    /// `jack_connect` program (tests override it); `jack_disconnect` is
+    /// looked up next to it (or `QZN3T_JACK_DISCONNECT`)
+    pub jack_connect: String,
+    pub jack_disconnect: String,
+    /// The headphones-mode JACK link is being (dis)connected
+    headphones_pending: Option<Receiver<bool>>,
+    /// True while the headphones link is being changed
+    pub headphones_busy: bool,
+    /// Last headphones link failure (shown in the overlay)
+    pub headphones_error: Option<String>,
 }
 
 /// On/off control for the tuner detector, shared with the tuner
@@ -366,7 +400,107 @@ impl SettingsState {
             hotspot_error: None,
             net_addresses: Vec::new(),
             net_addresses_at: None,
+            jack_connect: std::env::var("QZN3T_JACK_CONNECT")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| "jack_connect".to_string()),
+            jack_disconnect: std::env::var("QZN3T_JACK_DISCONNECT")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| "jack_disconnect".to_string()),
+            headphones_pending: None,
+            headphones_busy: false,
+            headphones_error: None,
         }
+    }
+
+    /// Connect or disconnect the mixer's output to/from the second playback
+    /// channel (`system:playback_2`).  The first channel
+    /// (`qzn3t_mixer:output_1 -> system:playback_1`) is wired by `cfgEffects`
+    /// and stays; headphones mode only adds/removes the link to channel 2 so
+    /// the mono mixer signal is heard in both ears.
+    ///
+    /// `jack_connect` / `jack_disconnect` are small command-line clients
+    /// (no libjack dependency in the GUI).  Returns true when the link is in
+    /// the requested state (a `jack_disconnect` of a link that was already
+    /// gone is fine — `jack_disconnect` exits 1 with "already disconnected?"
+    /// in that case).
+    fn run_headphones_link(program: &str, second_program: &str, on: bool) -> Result<bool, String> {
+        let (cmd, args): (&str, [&str; 2]) = if on {
+            (program, [HEADPHONES_SOURCE, HEADPHONES_SECOND])
+        } else {
+            (second_program, [HEADPHONES_SOURCE, HEADPHONES_SECOND])
+        };
+        let output = std::process::Command::new(cmd)
+            .args(args)
+            .output()
+            .map_err(|e| format!("cannot run {cmd}: {e}"))?;
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let out = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if output.status.success() {
+            return Ok(true);
+        }
+        if !on && (err.contains("already disconnected") || out.contains("already disconnected")) {
+            return Ok(true);
+        }
+        let msg = if err.is_empty() { out } else { err };
+        Err(if msg.is_empty() {
+            format!("{cmd} failed ({})", output.status)
+        } else {
+            msg
+        })
+    }
+
+    /// Turn headphones mode on (mixer output also to `system:playback_2`)
+    /// or off.  Saves the choice in `.settings` and updates the JACK graph
+    /// on a worker thread (see `headphones_busy` / `headphones_error`).
+    pub fn set_headphones(&mut self, on: bool) {
+        if self.headphones_busy {
+            return;
+        }
+        if self.settings.headphones != on {
+            self.settings.headphones = on;
+            self.settings.save(&self.pedal_dir);
+        }
+        self.start_headphones_link(on);
+    }
+
+    /// Re-apply the saved headphones setting (start-up and after a mode
+    /// switch that restarted the mixer, which drops the link)
+    pub fn apply_saved_headphones(&mut self) {
+        if self.settings.headphones && !self.headphones_busy && self.headphones_pending.is_none() {
+            self.start_headphones_link(true);
+        }
+    }
+
+    fn start_headphones_link(&mut self, on: bool) {
+        let connect = self.jack_connect.clone();
+        let disconnect = self.jack_disconnect.clone();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let ok = match Self::run_headphones_link(&connect, &disconnect, on) {
+                Ok(ok) => ok,
+                Err(e) => {
+                    eprintln!("Error qzn3t_gui: headphones link: {e}");
+                    false
+                }
+            };
+            let _ = tx.send(ok);
+        });
+        self.headphones_pending = Some(rx);
+        self.headphones_busy = true;
+        self.headphones_error = None;
+    }
+
+    /// Wait for the headphones link worker (tests); returns its result
+    pub fn wait_headphones(&mut self) -> Option<bool> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.headphones_busy && Instant::now() < deadline {
+            self.poll();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.poll();
+        Some(self.headphones_error.is_none() && self.settings.headphones)
     }
 
     /// Re-read the interface IP addresses when they are stale (every
@@ -607,6 +741,29 @@ impl SettingsState {
                     self.hotspot_busy = false;
                     self.hotspot_ok = Some(false);
                     self.hotspot_error = Some("hotspot command stopped".to_string());
+                    changed = true;
+                }
+            }
+        }
+        if let Some(rx) = self.headphones_pending.take() {
+            match rx.try_recv() {
+                Ok(ok) => {
+                    self.headphones_busy = false;
+                    self.headphones_error = if ok {
+                        None
+                    } else {
+                        Some(if self.settings.headphones {
+                            "could not connect headphone channel".to_string()
+                        } else {
+                            "could not disconnect headphone channel".to_string()
+                        })
+                    };
+                    changed = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => self.headphones_pending = Some(rx),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.headphones_busy = false;
+                    self.headphones_error = Some("headphones command stopped".to_string());
                     changed = true;
                 }
             }
@@ -860,6 +1017,7 @@ enum Part {
     MasterSlider,
     BrightnessSlider,
     TunerToggle,
+    HeadphonesToggle,
     HotspotToggle,
     HotspotPassword,
     Restart,
@@ -880,6 +1038,8 @@ struct Controls {
     brightness_value: RectF,
     tuner_label: RectF,
     tuner_toggle: RectF,
+    headphones_label: RectF,
+    headphones_toggle: RectF,
     hotspot_label: RectF,
     hotspot_toggle: RectF,
     hotspot_status: RectF,
@@ -1009,7 +1169,7 @@ impl SettingsOverlay {
 
     fn controls(&self, theme: &Theme) -> Controls {
         let w = (theme.width as f32 * 0.62).min(theme.px(820.0)).max(300.0);
-        let h = (theme.height as f32 * 0.74).min(theme.px(560.0)).max(260.0);
+        let h = (theme.height as f32 * 0.86).min(theme.px(600.0)).max(260.0);
         let b = self.bounds;
         let panel = RectF::new(b.center_x() - w / 2.0, b.center_y() - h / 2.0, w, h);
         let inner = panel.inset(theme.px(28.0));
@@ -1042,6 +1202,18 @@ impl SettingsOverlay {
         let tuner_toggle = RectF::new(
             tuner_right.x,
             tuner_row.center_y() - toggle_h / 2.0,
+            toggle_w,
+            toggle_h,
+        );
+
+        // Headphones toggle: send the mixer output to both playback channels
+        // (label with a headphones icon | toggle ON/OFF)
+        let rest = next_row(rest);
+        let (headphones_row, rest) = rest.split_top(row_h);
+        let (headphones_label, headphones_right) = headphones_row.split_left(theme.px(170.0));
+        let headphones_toggle = RectF::new(
+            headphones_right.x,
+            headphones_row.center_y() - toggle_h / 2.0,
             toggle_w,
             toggle_h,
         );
@@ -1112,6 +1284,8 @@ impl SettingsOverlay {
             brightness_value,
             tuner_label,
             tuner_toggle,
+            headphones_label,
+            headphones_toggle,
             hotspot_label,
             hotspot_toggle,
             hotspot_status,
@@ -1132,6 +1306,8 @@ impl SettingsOverlay {
             Some(Part::BrightnessSlider)
         } else if c.tuner_toggle.expand(theme.px(8.0)).contains(x, y) {
             Some(Part::TunerToggle)
+        } else if c.headphones_toggle.expand(theme.px(8.0)).contains(x, y) {
+            Some(Part::HeadphonesToggle)
         } else if c.hotspot_toggle.expand(theme.px(8.0)).contains(x, y) {
             Some(Part::HotspotToggle)
         } else if c.hotspot_password.expand(theme.px(4.0)).contains(x, y) {
@@ -1234,6 +1410,40 @@ impl SettingsOverlay {
     }
 }
 
+/// Draw a headphones symbol inside `rect`: a headband arc with two ear cups
+/// below its ends (drawn with lines / filled rounded rects / circles)
+fn paint_headphones_icon(canvas: &mut Canvas, rect: RectF, colour: Colour, on: bool) {
+    let theme = canvas.theme();
+    let cx = rect.center_x();
+    let cy = rect.center_y();
+    let r = rect.h.min(rect.w) * 0.36;
+    let width = theme.px(3.5);
+    // Headband: upper half circle from the left to the right side
+    let steps = 18;
+    let mut prev: Option<(f32, f32)> = None;
+    for i in 0..=steps {
+        let a = std::f32::consts::PI + i as f32 * std::f32::consts::PI / steps as f32;
+        let p = (cx + a.cos() * r, cy + a.sin() * r);
+        if let Some(q) = prev {
+            canvas.line(q.0, q.1, p.0, p.1, width, colour);
+        }
+        prev = Some(p);
+    }
+    // Ear cups: small rounded rectangles at the bottom of each side
+    let cup_w = (r * 0.50).max(theme.px(6.0));
+    let cup_h = (r * 0.80).max(theme.px(10.0));
+    let top = cy + r * 0.22;
+    let left = RectF::new(cx - r - cup_w * 0.5, top, cup_w, cup_h);
+    let right = RectF::new(cx + r - cup_w * 0.5, top, cup_w, cup_h);
+    canvas.fill_rounded(left, cup_w * 0.45, colour);
+    canvas.fill_rounded(right, cup_w * 0.45, colour);
+    // A small "sound" dot in each cup when on (the cups read as hollow otherwise)
+    if on {
+        canvas.fill_circle(left.center_x(), left.center_y(), cup_w * 0.18, TEXT_ON_ACCENT);
+        canvas.fill_circle(right.center_x(), right.center_y(), cup_w * 0.18, TEXT_ON_ACCENT);
+    }
+}
+
 /// Percent (1..=100) for a pointer x on the brightness slider
 fn brightness_at(slider: &RectF, x: f32) -> f32 {
     let t = ((x - slider.x) / slider.w).clamp(0.0, 1.0);
@@ -1284,6 +1494,11 @@ impl Widget for SettingsOverlay {
                         let mut st = self.state.lock().unwrap();
                         let on = st.settings.tuner_enabled;
                         st.set_tuner_enabled(!on);
+                    }
+                    Some(Part::HeadphonesToggle) => {
+                        let mut st = self.state.lock().unwrap();
+                        let on = st.settings.headphones;
+                        st.set_headphones(!on);
                     }
                     Some(Part::HotspotToggle) => {
                         let mut st = self.state.lock().unwrap();
@@ -1519,6 +1734,56 @@ impl Widget for SettingsOverlay {
             Align::Left,
             VAlign::Middle,
         );
+
+        // Headphones toggle: a headphones icon + label, the switch, ON/OFF
+        // (and a short description of what it does)
+        {
+            let h_on = st.settings.headphones;
+            let label = c.headphones_label;
+            let icon_w = theme.px(30.0);
+            let icon = RectF::new(label.x, label.center_y() - icon_w / 2.0, icon_w, icon_w);
+            paint_headphones_icon(canvas, icon, if h_on { TEXT } else { TEXT_DIM }, h_on);
+            let text_rect = RectF::new(icon.right() + theme.px(8.0), label.y, label.w - icon_w - theme.px(8.0), label.h);
+            canvas.text(
+                "Headphones",
+                text_rect,
+                FONT_SANS_BOLD,
+                theme.font_body(),
+                TEXT,
+                Align::Left,
+                VAlign::Middle,
+            );
+            let t = c.headphones_toggle;
+            let tr = t.h / 2.0;
+            let (bg, edge) = if st.headphones_busy {
+                (BUTTON_PRESSED, BORDER)
+            } else if h_on {
+                (GOOD, BORDER)
+            } else {
+                (RECESSED, BORDER)
+            };
+            canvas.fill_rounded(t, tr, bg);
+            canvas.stroke_rounded(t, tr, edge);
+            let knob_x = if h_on { t.right() - tr } else { t.x + tr };
+            canvas.fill_circle(knob_x, t.center_y(), tr - theme.px(5.0), TEXT);
+            let state_label = RectF::new(t.right() + theme.px(14.0), t.y, theme.px(90.0), t.h);
+            let (text, colour) = if st.headphones_busy {
+                ("...", TEXT)
+            } else if h_on {
+                ("ON", TEXT)
+            } else {
+                ("OFF", TEXT_DIM)
+            };
+            canvas.text(text, state_label, FONT_SANS_BOLD, theme.font_body(), colour, Align::Left, VAlign::Middle);
+            let info = RectF::new(t.right() + theme.px(70.0), t.y, (c.headphones_label.x + c.title.w - (t.right() + theme.px(70.0))).max(0.0), t.h);
+            let hint = if let Some(err) = &st.headphones_error {
+                (err.clone(), WARN)
+            } else {
+                ("output to both channels".to_string(), if h_on { TEXT } else { TEXT_DIM })
+            };
+            let shown = crate::editor::fit_text(canvas, &hint.0, &hint.0, FONT_SANS, theme.font_small(), info.w);
+            canvas.text(&shown, info, FONT_SANS, theme.font_small(), hint.1, Align::Left, VAlign::Middle);
+        }
 
         // Wi-Fi hotspot: toggle, state, SSID and the (masked) password
         canvas.text(
@@ -1808,6 +2073,12 @@ mod tests {
         assert!(parse_settings(r#"{"brightness":0}"#).is_err());
         assert!(parse_settings(r#"{"brightness":101}"#).is_err());
         assert!(parse_settings(r#"{"brightness":"high"}"#).is_err());
+        // Headphones mode: off unless saved on
+        assert!(!Settings::default().headphones);
+        assert!(!parse_settings(r#"{"master":1}"#).unwrap().headphones);
+        assert!(parse_settings(r#"{"master":1,"headphones":true}"#).unwrap().headphones);
+        assert!(!parse_settings(r#"{"master":1,"headphones":false}"#).unwrap().headphones);
+        assert!(parse_settings(r#"{"master":1,"headphones":1}"#).is_err());
     }
 
     #[test]
@@ -1883,6 +2154,7 @@ mod tests {
             brightness: Some(40.0),
             hotspot: true,
             hotspot_password: "s3cret-pass".to_string(),
+            headphones: true,
         };
         s.save(&dir);
         let loaded = Settings::load(&dir);
@@ -2259,6 +2531,150 @@ mod tests {
         ov.on_pointer(PointerEvent { kind: MouseEventType::Down, x: t.center_x(), y: t.center_y() });
         assert!(state.lock().unwrap().settings.hotspot);
         assert!(state.lock().unwrap().hotspot_busy);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Fake `jack_connect` / `jack_disconnect`: append their arguments to a
+    /// log (and optionally exit non-zero on connect)
+    fn fake_jack(dir: &Path, log: &Path, fail_connect: bool) -> (String, String) {
+        let connect = dir.join("jack_connect");
+        let disconnect = dir.join("jack_disconnect");
+        std::fs::write(
+            &connect,
+            format!(
+                "#!/bin/sh\necho \"connect $*\" >> {log}\n{fail}\nexit 0\n",
+                log = log.display(),
+                fail = if fail_connect { "echo \"could not connect\" >&2; exit 1" } else { ":" },
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &disconnect,
+            format!(
+                "#!/bin/sh\necho \"disconnect $*\" >> {log}\ncase \"$*\" in *already*) exit 0 ;; esac\nexit 0\n",
+                log = log.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [&connect, &disconnect] {
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        (
+            connect.to_string_lossy().into_owned(),
+            disconnect.to_string_lossy().into_owned(),
+        )
+    }
+
+    #[test]
+    fn headphones_toggle_links_both_channels_and_persists() {
+        let dir = temp_dir("headphones");
+        let (osc, _rx) = osc_receiver();
+        let tuner = Arc::new(Mutex::new(TunerControl { enabled: true }));
+        let log = dir.join("jack.log");
+        let (jc, jd) = fake_jack(&dir, &log, false);
+        let mut st = SettingsState::new(dir.clone(), osc.clone(), "/bin/true".into(), tuner.clone());
+        st.jack_connect = jc.clone();
+        st.jack_disconnect = jd.clone();
+        assert!(!st.settings.headphones);
+
+        // On: connects the mixer output to the second playback channel and
+        // saves the setting
+        st.set_headphones(true);
+        assert!(st.settings.headphones);
+        assert!(st.headphones_busy);
+        assert!(Settings::load(&dir).headphones, "saved in .settings");
+        assert_eq!(st.wait_headphones(), Some(true));
+        assert!(st.headphones_error.is_none(), "{:?}", st.headphones_error);
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            logged.trim(),
+            format!("connect {HEADPHONES_SOURCE} {HEADPHONES_SECOND}"),
+            "{logged}"
+        );
+
+        // Off: disconnects it and saves the setting
+        st.set_headphones(false);
+        assert!(!st.settings.headphones);
+        assert!(!Settings::load(&dir).headphones);
+        assert_eq!(st.wait_headphones(), Some(false));
+        assert!(st.headphones_error.is_none(), "{:?}", st.headphones_error);
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            logged.contains(&format!("disconnect {HEADPHONES_SOURCE} {HEADPHONES_SECOND}")),
+            "{logged}"
+        );
+
+        // A saved "on" is re-applied at start-up (apply_saved_headphones)
+        Settings {
+            headphones: true,
+            ..Settings::default()
+        }
+        .save(&dir);
+        let _ = std::fs::remove_file(&log);
+        let mut st = SettingsState::new(dir.clone(), osc, "/bin/true".into(), tuner);
+        st.jack_connect = jc;
+        st.jack_disconnect = jd;
+        assert!(st.settings.headphones);
+        st.apply_saved_headphones();
+        assert_eq!(st.wait_headphones(), Some(true));
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            logged.trim(),
+            format!("connect {HEADPHONES_SOURCE} {HEADPHONES_SECOND}"),
+            "{logged}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn headphones_link_failure_is_reported() {
+        let dir = temp_dir("headphones-fail");
+        let (osc, _rx) = osc_receiver();
+        let tuner = Arc::new(Mutex::new(TunerControl { enabled: true }));
+        let log = dir.join("jack.log");
+        let (jc, jd) = fake_jack(&dir, &log, true);
+        let mut st = SettingsState::new(dir.clone(), osc, "/bin/true".into(), tuner);
+        st.jack_connect = jc;
+        st.jack_disconnect = jd;
+        st.set_headphones(true);
+        assert_eq!(st.wait_headphones(), Some(false));
+        assert!(st.headphones_error.is_some());
+        // The toggle still reflects what the user chose (saved in .settings)
+        assert!(st.settings.headphones);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn headphones_toggle_pointer_tap_switches_setting() {
+        let dir = temp_dir("headphonesptr");
+        let (osc, _rx) = osc_receiver();
+        let tuner = Arc::new(Mutex::new(TunerControl { enabled: true }));
+        let log = dir.join("jack.log");
+        let (jc, jd) = fake_jack(&dir, &log, false);
+        let mut st = SettingsState::new(dir.clone(), osc, "/bin/true".into(), tuner);
+        st.jack_connect = jc;
+        st.jack_disconnect = jd;
+        let state = Arc::new(Mutex::new(st));
+        let bounds = RectF::new(0.0, 0.0, 1280.0, 640.0);
+        let theme = Theme::new(1280, 640);
+        let mut ov = SettingsOverlay::new(bounds, state.clone());
+        let c = ov.controls(&theme);
+        let t = c.headphones_toggle;
+        ov.on_pointer(PointerEvent { kind: MouseEventType::Down, x: t.center_x(), y: t.center_y() });
+        assert!(state.lock().unwrap().settings.headphones);
+        assert!(state.lock().unwrap().headphones_busy);
+        let r = state.lock().unwrap().wait_headphones();
+        assert_eq!(r, Some(true));
+        // The toggle is inside the panel and the panel fits the screen
+        assert!(c.panel.contains(t.center_x(), t.center_y()));
+        assert!(c.panel.y >= 0.0 && c.panel.bottom() <= bounds.bottom());
+        // The row sits between Tuner and Hotspot
+        assert!(c.tuner_toggle.center_y() < t.center_y());
+        assert!(t.center_y() < c.hotspot_toggle.center_y());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

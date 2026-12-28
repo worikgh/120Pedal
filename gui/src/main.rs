@@ -714,6 +714,9 @@ fn inner_main() -> Result<(), Box<dyn Error>> {
     // point in the background when `.settings` says it should be on)
     if let Ok(mut st) = settings_state.lock() {
         st.apply_saved_hotspot();
+        // Headphones mode: add the second playback channel link when saved
+        // on (the mode command above has just started the mixer)
+        st.apply_saved_headphones();
     }
     let settings_button = SettingsButton::new(lay.settings, settings_state.clone());
 
@@ -990,6 +993,11 @@ fn inner_main() -> Result<(), Box<dyn Error>> {
         if epoch != last_live_epoch {
             last_live_epoch = epoch;
             resend_mixer_levels(&osc, &pedals_path, &settings_state, &pedal_state_for_levels);
+            // The Live mode (re)started the mixer: re-apply the headphones
+            // mode's link to the second playback channel
+            if let Ok(mut st) = settings_state.lock() {
+                st.apply_saved_headphones();
+            }
         }
         // Keep the edit-bus (audition) level at the selected switch's fader
         // volume
