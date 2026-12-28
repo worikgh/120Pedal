@@ -406,6 +406,18 @@ file current when behaviour changes.)
   `jack_midi` is adopted (`adopt_selected_slot`) without sending host ops,
   so the editor's selected route stays in step with the host (otherwise
   structure edits fail with `resp -206`).
+- **External (web editor) changes**: the local editor loads `boards/` +
+  `switches.json` once at GUI start; `EditorState::poll` →
+  `reload_from_disk()` (500 ms throttle, mtime signature of `switches.json`
+  + `boards/*.json`) re-reads them when the web editor (mod-ui bridge /
+  fallback) deleted/added/assigned boards while the GUI ran — otherwise EDIT
+  kept showing a deleted board and the old switch assignment and ASSIGN… did
+  not list new boards.  Only when the draft is clean and no transaction is
+  in flight (unsaved local edits are never clobbered); `committed` is
+  re-derived with `initial_host_state`, draft/saved synced, edit bus/focus
+  cleared.  The main screen's card names already follow `.names` /
+  `switches.json` (`EffectStrip::refresh_names`); an unassigned switch
+  shows `Effect <N>` (fallback in `effects::effect_name`) and is silent.
 - `SAVE` writes `boards/*.json`, `switches.json`, and regenerates `Initialise`,
   `pedal_<N>`, `.names`, `pedal.cfg`.  `save_board` overwrites the file that
   already holds the board (matched by the `name` inside the JSON), not by a

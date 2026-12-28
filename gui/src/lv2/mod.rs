@@ -93,6 +93,12 @@ pub struct EditorState {
     last_param_send: RefCell<Option<(u16, String, Instant)>>,
     /// Last time `.state` was checked for a foot-switch selection change
     last_state_check: Option<Instant>,
+    /// Modification times of `switches.json` + `boards/*.json` last read: a
+    /// change means the web editor (mod-ui bridge / fallback) edited PEDALS
+    /// behind the local editor's back, so the boards/assignment are re-read
+    disk_sig: Option<Vec<(String, Option<std::time::SystemTime>)>>,
+    /// Throttle for the disk-signature check
+    last_disk_check: Option<Instant>,
 }
 
 /// Minimum interval between live `param_set` messages during a drag
@@ -150,9 +156,86 @@ impl EditorState {
             rescan_requested: false,
             last_param_send: RefCell::new(None),
             last_state_check: None,
+            disk_sig: None,
+            last_disk_check: None,
         };
+        state.disk_sig = Some(state.disk_signature());
         state.catalogue.ensure_loaded(false);
         state
+    }
+
+    /// Modification-time signature of the files the editor's boards and
+    /// assignment come from (`switches.json`, `boards/*.json`).
+    fn disk_signature(&self) -> Vec<(String, Option<std::time::SystemTime>)> {
+        let mut sig = Vec::new();
+        let mut push = |path: PathBuf| {
+            let t = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+            sig.push((path.to_string_lossy().into_owned(), t));
+        };
+        push(self.pedals_dir.join("switches.json"));
+        let boards_dir = self.pedals_dir.join("boards");
+        push(boards_dir.clone());
+        if let Ok(entries) = std::fs::read_dir(&boards_dir) {
+            let mut files: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+                .collect();
+            files.sort();
+            for f in files {
+                push(f);
+            }
+        }
+        sig
+    }
+
+    /// Re-read `boards/` + `switches.json` when they changed on disk (the
+    /// web editor saves directly to the PEDALS files while the GUI runs;
+    /// the local editor's state is loaded at start-up and would otherwise
+    /// keep showing the old boards and switch assignment — the deleted
+    /// board still listed, a new one not offered by ASSIGN…).  Only when the
+    /// local draft is clean and no transaction is running: an unsaved edit
+    /// is never clobbered.  Returns true when the state changed.
+    pub fn reload_from_disk(&mut self) -> bool {
+        let due = self
+            .last_disk_check
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(500));
+        if !due || self.tx_rx.is_some() || self.dirty() {
+            return false;
+        }
+        self.last_disk_check = Some(Instant::now());
+        let sig = self.disk_signature();
+        if self.disk_sig.as_ref() == Some(&sig) {
+            return false;
+        }
+        self.disk_sig = Some(sig);
+        let boards = pedal_state::load_boards(&self.pedals_dir).unwrap_or_else(|e| {
+            eprintln!("Error editor: cannot load boards: {e}");
+            self.boards.clone()
+        });
+        let assignment = pedal_state::load_assignment(&self.pedals_dir).unwrap_or_else(|e| {
+            eprintln!("Error editor: cannot load switches: {e}");
+            self.assignment.clone()
+        });
+        if boards == self.boards && assignment == self.assignment {
+            return false;
+        }
+        self.boards = boards;
+        self.assignment = assignment;
+        self.saved_boards = self.boards.clone();
+        self.saved_assignment = self.assignment.clone();
+        // The web editor put the host into this state (the same planner);
+        // start the next transaction from it, like `load` does.
+        self.committed = initial_host_state(&self.assignment, &self.boards, self.selected_slot);
+        self.last_committed = Some(Draft {
+            boards: self.boards.clone(),
+            assignment: self.assignment.clone(),
+            edit_bus: None,
+        });
+        self.edit_bus = None;
+        self.undo = None;
+        self.focus = None;
+        true
     }
 
     pub fn draft(&self) -> Draft {
@@ -302,6 +385,9 @@ impl EditorState {
     /// Poll background work; true when something changed for the UI
     pub fn poll(&mut self) -> bool {
         let mut changed = self.poll_state_selection();
+        if self.reload_from_disk() {
+            changed = true;
+        }
         if self.catalogue.poll() {
             changed = true;
         }
@@ -1063,6 +1149,54 @@ mod tests {
         assert_eq!(boards[0].plugins.len(), 2);
         assert_eq!(boards[0].volume, Some(0.72));
         assert_eq!(ed.boards[0].volume, Some(0.72));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_edit_of_boards_and_switches_is_picked_up() {
+        // The web editor (mod-ui bridge) edits PEDALS/boards + switches.json
+        // while the GUI runs: the local editor loaded its state at start-up
+        // and must re-read it, or the deleted board stays listed, a new one
+        // is missing from ASSIGN..., and the switch still points at the old
+        // board.
+        let dir = temp_pedals("external");
+        let host = fake_host(None);
+        let mut ed = setup(
+            &dir,
+            &host.addr,
+            &[simple_board("A", &["http://x/a"]), simple_board("B", &["http://x/b"])],
+            &[(1, "A"), (2, "B")],
+        );
+        ed.set_selected_slot(Some(1));
+        wait_idle(&mut ed);
+        // Another process unassigns switch 2, deletes B and adds C (the
+        // order the web editor's delete does it: switches first)
+        let mut asg = pedal_state::load_assignment(&dir).unwrap();
+        asg.slots.iter_mut().find(|s| s.slot == 2).unwrap().board = None;
+        pedal_state::save_assignment(&asg, &dir).unwrap();
+        pedal_state::delete_board("B", &dir).unwrap();
+        pedal_state::save_board(&simple_board("C", &["http://x/c"]), &dir).unwrap();
+        // Force the throttled check to run now
+        ed.last_disk_check = None;
+        assert!(ed.poll());
+        assert!(ed.boards.iter().any(|b| b.name == "A"));
+        assert!(ed.boards.iter().any(|b| b.name == "C"));
+        assert!(ed.boards.iter().all(|b| b.name != "B"), "{:?}", ed.boards);
+        assert_eq!(ed.assignment.board_for(2), None);
+        assert_eq!(ed.assignment.board_for(1), Some("A"));
+        assert!(!ed.dirty());
+        // A second poll with nothing new is quiet
+        ed.last_disk_check = None;
+        assert!(!ed.reload_from_disk());
+        // An unsaved draft is never clobbered by a disk change
+        ed.add_plugin("A", "http://x/d");
+        wait_idle(&mut ed);
+        assert!(ed.dirty());
+        pedal_state::delete_board("C", &dir).unwrap();
+        ed.last_disk_check = None;
+        assert!(!ed.reload_from_disk());
+        assert!(ed.boards.iter().any(|b| b.name == "C"), "draft kept");
+        assert_eq!(ed.boards[0].plugins.len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
